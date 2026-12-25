@@ -511,6 +511,9 @@ but anyone can view the hosted images and videos.
 Media files are stored in the file system based on the `BLOSSOM_PATH` environment variable set in the `.env` file. 
 The default path is `./blossom`.
 
+Earlier versions stored them next to that folder, as `blossom<sha256>`, unless the path ended with a slash. Those files
+are still served, and you can move them into the folder without the `blossom` in front of their names.
+
 ## Cloud Backups
 
 Haven can back up and restore your notes using a portable JSONL format. This can be done either with the built-in
