@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fiatjaf/eventstore/badger"
+	"github.com/fiatjaf/eventstore/lmdb"
 	"github.com/nbd-wtf/go-nostr"
 )
 
@@ -30,7 +32,11 @@ func newTestStore(t *testing.T, engine string) *relayStore {
 // onEachEngine runs a test on an empty database of every engine.
 func onEachEngine(t *testing.T, test func(t *testing.T, store *relayStore)) {
 	for _, engine := range []string{"badger", "lmdb"} {
-		t.Run(engine, func(t *testing.T) { test(t, newTestStore(t, engine)) })
+		t.Run(engine, func(t *testing.T) {
+			store := newTestStore(t, engine)
+			t.Parallel()
+			test(t, store)
+		})
 	}
 }
 
@@ -235,6 +241,36 @@ func TestDeletionSentRightAfterItsEvent(t *testing.T) {
 		}
 		if ids := stored(t, store, nostr.Filter{Kinds: []int{nostr.KindTextNote}}); len(ids) != 0 {
 			t.Errorf("%d of 50 deleted notes are still stored", len(ids))
+		}
+	})
+}
+
+// Clients that ask for more than the maximum used to get fewer than others.
+func TestLargeLimits(t *testing.T) {
+	onEachEngine(t, func(t *testing.T, store *relayStore) {
+		const most = 40
+		switch engine := store.DBBackend.(type) {
+		case *badger.BadgerBackend:
+			engine.MaxLimit = most
+		case *lmdb.LMDBBackend:
+			engine.MaxLimit = most
+		}
+		secret, _ := newKey(t)
+		for i := range most + 10 {
+			save(t, store, signedEvent(t, secret, nostr.KindTextNote, nostr.Timestamp(1000+i), "note"))
+		}
+		for _, limit := range []int{15, most, 5000} {
+			events, err := store.QueryEvents(context.Background(), nostr.Filter{Limit: limit})
+			if err != nil {
+				t.Fatal(err)
+			}
+			count := 0
+			for range events {
+				count++
+			}
+			if want := min(limit, most); count != want {
+				t.Errorf("a limit of %d returned %d events, want %d", limit, count, want)
+			}
 		}
 	})
 }

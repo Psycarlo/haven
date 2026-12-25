@@ -6,14 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/fiatjaf/eventstore"
+	"github.com/fiatjaf/eventstore/badger"
+	"github.com/fiatjaf/eventstore/lmdb"
 	"github.com/fiatjaf/khatru"
 	"github.com/nbd-wtf/go-nostr"
+	"github.com/nbd-wtf/go-nostr/nip45/hyperloglog"
 )
 
 var errDeleted = errors.New("blocked: this event has been deleted")
@@ -39,13 +43,36 @@ func (s *relayStore) attach(rl *khatru.Relay) {
 	rl.DeleteEvent = append(rl.DeleteEvent, s.DeleteEvent)
 	rl.QueryEvents = append(rl.QueryEvents, s.QueryEvents)
 	rl.CountEvents = append(rl.CountEvents, s.CountEvents)
+	// khatru sends counts of reactions, followers and comments here, and answers
+	// 0 without it. The estimate that goes with them is optional.
+	rl.CountEventsHLL = append(rl.CountEventsHLL,
+		func(ctx context.Context, filter nostr.Filter, _ int) (int64, *hyperloglog.HyperLogLog, error) {
+			count, err := s.CountEvents(ctx, filter)
+			return count, nil, err
+		})
 }
 
 func (s *relayStore) QueryEvents(ctx context.Context, filter nostr.Filter) (chan *nostr.Event, error) {
 	if isKhatruDeletionLookup(filter) {
 		return noEvents(), nil
 	}
+	// Asked for more than their maximum, the engines return a quarter of it.
+	if !eventstore.IsNegentropySession(ctx) {
+		filter.Limit = min(filter.Limit, maxLimit(s.DBBackend))
+	}
 	return s.DBBackend.QueryEvents(ctx, filter)
+}
+
+// maxLimit is the most events an engine returns for a filter.
+func maxLimit(db DBBackend) int {
+	switch engine := db.(type) {
+	case *badger.BadgerBackend:
+		return engine.MaxLimit
+	case *lmdb.LMDBBackend:
+		return engine.MaxLimit
+	default:
+		return math.MaxInt
+	}
 }
 
 // isKhatruDeletionLookup recognizes how khatru checks, before storing an event,

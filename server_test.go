@@ -113,4 +113,20 @@ func TestRelays(t *testing.T) {
 			t.Errorf("the author's deletion answered %q", got)
 		}
 	})
+	t.Run("reactions are counted", func(t *testing.T) {
+		client := connect(t, ws+"/", "")
+		note := signedEvent(t, ownerSecret, nostr.KindTextNote, nostr.Now(), "note")
+		for i := range 3 {
+			reaction := signedEvent(t, ownerSecret, nostr.KindReaction, nostr.Timestamp(1000+i), "+", nostr.Tag{"e", note.ID})
+			if got := answer(t, client, reaction); got != "ok" {
+				t.Fatal(got)
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		filter := nostr.Filter{Kinds: []int{nostr.KindReaction}, Tags: nostr.TagMap{"e": []string{note.ID}}}
+		if count, _, err := client.relay.Count(ctx, nostr.Filters{filter}); err != nil || count != 3 {
+			t.Errorf("counted %d reactions, want 3 (%v)", count, err)
+		}
+	})
 }
