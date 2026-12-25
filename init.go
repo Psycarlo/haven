@@ -1,11 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"io"
 	"log"
-	"log/slog"
 	"net/http"
 	"strings"
 	"text/template"
@@ -323,26 +320,10 @@ func initRelays(ctx context.Context) {
 	})
 
 	bl := blossom.New(outboxRelay, getHTTPScheme(config.RelayURL)+config.RelayURL)
-	bl.Store = blossom.EventStoreBlobIndexWrapper{Store: blossomDB, ServiceURL: bl.ServiceURL}
-	bl.StoreBlob = append(bl.StoreBlob, func(ctx context.Context, sha256 string, ext string, body []byte) error {
-		slog.Debug("storing blob", "sha256", sha256, "ext", ext)
-		file, err := fs.Create(config.BlossomPath + sha256)
-		if err != nil {
-			return err
-		}
-		if _, err := io.Copy(file, bytes.NewReader(body)); err != nil {
-			return err
-		}
-		return nil
-	})
-	bl.LoadBlob = append(bl.LoadBlob, func(ctx context.Context, sha256 string, ext string) (io.ReadSeeker, error) {
-		slog.Debug("loading blob", "sha256", sha256, "ext", ext)
-		return fs.Open(config.BlossomPath + sha256)
-	})
-	bl.DeleteBlob = append(bl.DeleteBlob, func(ctx context.Context, sha256 string, ext string) error {
-		slog.Debug("deleting blob", "sha256", sha256, "ext", ext)
-		return fs.Remove(config.BlossomPath + sha256)
-	})
+	bl.Store = blossom.EventStoreBlobIndexWrapper{Store: blobIndex{blossomDB}, ServiceURL: bl.ServiceURL}
+	bl.StoreBlob = append(bl.StoreBlob, storeBlob)
+	bl.LoadBlob = append(bl.LoadBlob, loadBlob)
+	bl.DeleteBlob = append(bl.DeleteBlob, deleteBlob)
 	bl.RejectUpload = append(bl.RejectUpload, func(ctx context.Context, event *nostr.Event, size int, ext string) (bool, string, int) {
 		if config.WhitelistedPubKeys.Has(event.PubKey) {
 			return false, ext, size
@@ -350,6 +331,9 @@ func initRelays(ctx context.Context) {
 
 		return true, "only media signed by whitelisted pubkeys are allowed", 403
 	})
+	guarded := http.NewServeMux()
+	guarded.Handle("/", guardBlossom(outboxRelay.Router()))
+	outboxRelay.SetRouter(guarded)
 	migrateBlossomMetadata(ctx, bl)
 
 	inboxRelay.Info.Name = config.InboxRelayName

@@ -129,4 +129,5 @@ func TestRelays(t *testing.T) {
 			t.Errorf("counted %d reactions, want 3 (%v)", count, err)
 		}
 	})
+	t.Run("blossom", func(t *testing.T) { testBlossom(t, url, ownerSecret, owner) })
 }
