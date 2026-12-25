@@ -184,7 +184,7 @@ func getLogLevelFromConfig() slog.Level {
 		return slog.LevelDebug
 	case "INFO":
 		return slog.LevelInfo
-	case "WARN":
+	case "WARN", "WARNING":
 		return slog.LevelWarn
 	case "ERROR":
 		return slog.LevelError
