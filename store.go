@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,6 +24,8 @@ var errDeleted = errors.New("blocked: this event has been deleted")
 type relayStore struct {
 	DBBackend
 	writing sync.Mutex
+	// The IDs saved since a backup began to read the database, nil outside of one.
+	savedMeanwhile map[string]struct{}
 }
 
 func newRelayStore(path string) *relayStore {
@@ -65,6 +68,7 @@ func (s *relayStore) SaveEvent(ctx context.Context, event *nostr.Event) error {
 	if err := s.DBBackend.SaveEvent(ctx, event); err != nil {
 		return err
 	}
+	s.noteSaved(event)
 	if event.Kind == nostr.KindDeletion {
 		return s.deleteTargets(ctx, event)
 	}
@@ -78,7 +82,11 @@ func (s *relayStore) ReplaceEvent(ctx context.Context, event *nostr.Event) error
 		return err
 	}
 	if !nostr.IsAddressableKind(event.Kind) || isIndexed(event.Tags.GetD()) {
-		return s.DBBackend.ReplaceEvent(ctx, event)
+		if err := s.DBBackend.ReplaceEvent(ctx, event); err != nil {
+			return err
+		}
+		s.noteSaved(event)
+		return nil
 	}
 
 	// The engine can't find the other versions of this address, so it would keep them all.
@@ -94,6 +102,7 @@ func (s *relayStore) ReplaceEvent(ctx context.Context, event *nostr.Event) error
 	if err := s.DBBackend.ReplaceEvent(ctx, event); err != nil {
 		return err
 	}
+	s.noteSaved(event)
 	for _, version := range versions {
 		if err := s.DBBackend.DeleteEvent(ctx, version); err != nil {
 			return err
@@ -106,6 +115,41 @@ func (s *relayStore) DeleteEvent(ctx context.Context, event *nostr.Event) error 
 	s.writing.Lock()
 	defer s.writing.Unlock()
 	return s.DBBackend.DeleteEvent(ctx, event)
+}
+
+// noteSaved keeps track of an event for a running backup.
+func (s *relayStore) noteSaved(event *nostr.Event) {
+	if s.savedMeanwhile != nil {
+		s.savedMeanwhile[event.ID] = struct{}{}
+	}
+}
+
+// eachEventWhileLive visits every event once while the relay keeps saving others.
+// Events saved meanwhile come last: one may replace a version that hasn't been
+// visited yet, and is itself newer than what is left to visit.
+func (s *relayStore) eachEventWhileLive(ctx context.Context, visit func(*nostr.Event) error) error {
+	s.writing.Lock()
+	s.savedMeanwhile = map[string]struct{}{}
+	s.writing.Unlock()
+
+	err := eachEvent(ctx, s.DBBackend, nostr.Filter{}, func(event *nostr.Event) error {
+		s.writing.Lock()
+		delete(s.savedMeanwhile, event.ID)
+		s.writing.Unlock()
+		return visit(event)
+	})
+
+	s.writing.Lock()
+	defer s.writing.Unlock()
+	left := slices.Sorted(maps.Keys(s.savedMeanwhile))
+	s.savedMeanwhile = nil
+	for _, id := range left {
+		if err != nil {
+			return err
+		}
+		err = eachEvent(ctx, s.DBBackend, nostr.Filter{IDs: []string{id}}, visit)
+	}
+	return err
 }
 
 // checkNotDeleted returns errDeleted when the event's author has asked to delete it (NIP-09).
