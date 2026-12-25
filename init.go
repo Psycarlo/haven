@@ -5,7 +5,6 @@ import (
 	"log"
 	"net/http"
 	"strings"
-	"text/template"
 	"time"
 
 	"github.com/fiatjaf/eventstore/badger"
@@ -174,26 +173,7 @@ func initRelays(ctx context.Context) {
 	privateDB.attach(privateRelay)
 	privateDeletions(privateRelay, privateDB)
 
-	mux := privateRelay.Router()
-
-	mux.HandleFunc("GET /private", func(w http.ResponseWriter, r *http.Request) {
-		tmpl := template.Must(template.ParseFiles("templates/index.html"))
-		data := struct {
-			RelayName        string
-			RelayPubkey      string
-			RelayDescription string
-			RelayURL         string
-		}{
-			RelayName:        config.PrivateRelayName,
-			RelayPubkey:      nPubToPubkey("PRIVATE_RELAY_NPUB", config.PrivateRelayNpub),
-			RelayDescription: config.PrivateRelayDescription,
-			RelayURL:         getWSScheme(config.RelayURL) + config.RelayURL + "/private",
-		}
-		err := tmpl.Execute(w, data)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-		}
-	})
+	privateRelay.Router().HandleFunc("GET /private", landingPage(privateRelay, "/private"))
 
 	chatRelay.Info.Name = config.ChatRelayName
 	chatRelay.Info.PubKey = nPubToPubkey("CHAT_RELAY_NPUB", config.ChatRelayNpub)
@@ -236,26 +216,7 @@ func initRelays(ctx context.Context) {
 
 	chatDB.attach(chatRelay)
 
-	mux = chatRelay.Router()
-
-	mux.HandleFunc("GET /chat", func(w http.ResponseWriter, r *http.Request) {
-		tmpl := template.Must(template.ParseFiles("templates/index.html"))
-		data := struct {
-			RelayName        string
-			RelayPubkey      string
-			RelayDescription string
-			RelayURL         string
-		}{
-			RelayName:        config.ChatRelayName,
-			RelayPubkey:      nPubToPubkey("CHAT_RELAY_NPUB", config.ChatRelayNpub),
-			RelayDescription: config.ChatRelayDescription,
-			RelayURL:         getWSScheme(config.RelayURL) + config.RelayURL + "/chat",
-		}
-		err := tmpl.Execute(w, data)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-		}
-	})
+	chatRelay.Router().HandleFunc("GET /chat", landingPage(chatRelay, "/chat"))
 
 	outboxRelay.Info.Name = config.OutboxRelayName
 	outboxRelay.Info.PubKey = nPubToPubkey("OUTBOX_RELAY_NPUB", config.OutboxRelayNpub)
@@ -297,26 +258,10 @@ func initRelays(ctx context.Context) {
 		return nil
 	})
 
-	mux = outboxRelay.Router()
-
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+	outboxPage := landingPage(outboxRelay, "/outbox")
+	outboxRelay.Router().HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		tmpl := template.Must(template.ParseFiles("templates/index.html"))
-		data := struct {
-			RelayName        string
-			RelayPubkey      string
-			RelayDescription string
-			RelayURL         string
-		}{
-			RelayName:        config.OutboxRelayName,
-			RelayPubkey:      nPubToPubkey("OUTBOX_RELAY_NPUB", config.OutboxRelayNpub),
-			RelayDescription: config.OutboxRelayDescription,
-			RelayURL:         getWSScheme(config.RelayURL) + config.RelayURL + "/outbox",
-		}
-		err := tmpl.Execute(w, data)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-		}
+		outboxPage(w, r)
 	})
 
 	bl := blossom.New(outboxRelay, getHTTPScheme(config.RelayURL)+config.RelayURL)
@@ -375,25 +320,5 @@ func initRelays(ctx context.Context) {
 
 	inboxDB.attach(inboxRelay)
 
-	mux = inboxRelay.Router()
-
-	mux.HandleFunc("GET /inbox", func(w http.ResponseWriter, r *http.Request) {
-		tmpl := template.Must(template.ParseFiles("templates/index.html"))
-		data := struct {
-			RelayName        string
-			RelayPubkey      string
-			RelayDescription string
-			RelayURL         string
-		}{
-			RelayName:        config.InboxRelayName,
-			RelayPubkey:      nPubToPubkey("INBOX_RELAY_NPUB", config.InboxRelayNpub),
-			RelayDescription: config.InboxRelayDescription,
-			RelayURL:         getWSScheme(config.RelayURL) + config.RelayURL + "/inbox",
-		}
-		err := tmpl.Execute(w, data)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-		}
-	})
-
+	inboxRelay.Router().HandleFunc("GET /inbox", landingPage(inboxRelay, "/inbox"))
 }

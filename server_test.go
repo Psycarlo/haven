@@ -130,5 +130,14 @@ func TestRelays(t *testing.T) {
 			t.Errorf("counted %d reactions, want 3 (%v)", count, err)
 		}
 	})
+	t.Run("every relay has a page", func(t *testing.T) {
+		for path, address := range map[string]string{"/private": "/private", "/chat": "/chat", "/inbox": "/inbox", "/": "/outbox"} {
+			code, page := send(t, "GET", url+path, "", "")
+			if code != http.StatusOK || !strings.Contains(page, "wss://"+config.RelayURL+address) {
+				t.Errorf("GET %s answered %d without the address of the relay", path, code)
+			}
+		}
+	})
+
 	t.Run("blossom", func(t *testing.T) { testBlossom(t, url, ownerSecret, owner) })
 }
