@@ -1,8 +1,6 @@
 package main
 
 import (
-	"context"
-
 	"github.com/barrydeen/haven/pkg/wot"
 	"github.com/fiatjaf/khatru"
 	"github.com/fiatjaf/khatru/policies"
@@ -20,36 +18,6 @@ func privateAccess(rl *khatru.Relay) {
 	rl.RejectFilter = append(rl.RejectFilter, policies.MustAuth, MustBeWhitelistedToQuery)
 	rl.RejectCountFilter = append(rl.RejectCountFilter, policies.MustAuth, MustBeWhitelistedToQuery)
 	rl.PreventBroadcast = append(rl.PreventBroadcast, notWhitelistedToRead)
-}
-
-// privateDeletions keeps strangers from finding out what /private holds. khatru
-// looks up what a deletion points at, and answers whether it's there, before any
-// policy runs. That lookup finds nothing here: the store carries the deletion out
-// itself, once it has been accepted.
-func privateDeletions(rl *khatru.Relay, store *relayStore) {
-	for i, query := range rl.QueryEvents {
-		rl.QueryEvents[i] = func(ctx context.Context, filter nostr.Filter) (chan *nostr.Event, error) {
-			if khatru.IsInternalCall(ctx) && khatru.GetConnection(ctx) != nil {
-				return noEvents(), nil
-			}
-			return query(ctx, filter)
-		}
-	}
-	rl.RejectEvent = append(rl.RejectEvent, func(ctx context.Context, event *nostr.Event) (bool, string) {
-		if event.Kind != nostr.KindDeletion {
-			return false, ""
-		}
-		targets, err := store.targets(ctx, event)
-		if err != nil {
-			return true, "error: " + err.Error()
-		}
-		for _, target := range targets {
-			if target.PubKey != event.PubKey {
-				return true, "blocked: you are not the author of this event"
-			}
-		}
-		return false, ""
-	})
 }
 
 // chatAccess lets only clients logged in with a key in the web of trust read /chat.

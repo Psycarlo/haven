@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
@@ -34,31 +33,35 @@ func TestExportKeepsEveryEvent(t *testing.T) {
 	})
 }
 
+// Some are read from the database after all, and some must be added at the end.
 func TestExportIncludesEventsSavedMeanwhile(t *testing.T) {
 	onEachEngine(t, func(t *testing.T, store *relayStore) {
 		secret, _ := newKey(t)
-		save(t, store,
-			signedEvent(t, secret, nostr.KindTextNote, 1002, "read first"),
-			signedEvent(t, secret, nostr.KindTextNote, 1001, "read next"),
-			signedEvent(t, secret, nostr.KindProfileMetadata, 1000, "old profile"),
-		)
-		profile := signedEvent(t, secret, nostr.KindProfileMetadata, 1003, "new profile")
-		var visited []string
+		save(t, store, signedEvent(t, secret, nostr.KindProfileMetadata, 500, "old profile"))
+		for i := range pageSize + 10 {
+			save(t, store, signedEvent(t, secret, nostr.KindTextNote, nostr.Timestamp(1000+i), "note"))
+		}
+		profile := signedEvent(t, secret, nostr.KindProfileMetadata, 5000, "new profile")
+		late := signedEvent(t, secret, nostr.KindTextNote, 600, "imported meanwhile")
+		visited := map[string]int{}
 		err := store.eachEventWhileLive(context.Background(), func(event *nostr.Event) error {
 			if len(visited) == 0 {
-				save(t, store, profile)
+				save(t, store, profile, late)
 			}
-			visited = append(visited, event.ID)
+			visited[event.ID]++
 			return nil
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Contains(visited, profile.ID) {
-			t.Error("a profile edited during the backup is missing from it")
+		if len(visited) != pageSize+12 || visited[profile.ID] != 1 || visited[late.ID] != 1 {
+			t.Errorf("visited %d events, the new profile %d times and the imported note %d times",
+				len(visited), visited[profile.ID], visited[late.ID])
 		}
-		if distinct := slices.Compact(slices.Sorted(slices.Values(visited))); len(distinct) != len(visited) {
-			t.Error("an event was visited twice")
+		for _, times := range visited {
+			if times != 1 {
+				t.Fatalf("an event was visited %d times", times)
+			}
 		}
 	})
 }

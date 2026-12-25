@@ -147,7 +147,7 @@ func initRelays(ctx context.Context) {
 	privateAccess(privateRelay)
 
 	privateRelay.RejectEvent = append(privateRelay.RejectEvent,
-		TagsMustBeSafe,
+		DTagMustHaveValue,
 		policies.RejectEventsWithBase64Media,
 		eventKeyOrIPRateLimiter(
 			privateRelayLimits.EventKeyLimiterTokensPerInterval,
@@ -157,7 +157,7 @@ func initRelays(ctx context.Context) {
 			time.Minute*time.Duration(privateRelayLimits.EventIPLimiterInterval),
 			privateRelayLimits.EventIPLimiterMaxTokens,
 		),
-		MustBeWhitelistedToPost,
+		AuthorsMayDelete(privateDB, MustBeWhitelistedToPost),
 	)
 
 	privateRelay.RejectConnection = append(privateRelay.RejectConnection,
@@ -171,7 +171,6 @@ func initRelays(ctx context.Context) {
 	privateRelay.OnConnect = append(privateRelay.OnConnect, khatru.RequestAuth)
 
 	privateDB.attach(privateRelay)
-	privateDeletions(privateRelay, privateDB)
 
 	privateRelay.Router().HandleFunc("GET /private", landingPage(privateRelay, "/private"))
 
@@ -192,16 +191,18 @@ func initRelays(ctx context.Context) {
 	chatAccess(chatRelay)
 
 	chatRelay.RejectEvent = append(chatRelay.RejectEvent,
-		TagsMustBeSafe,
+		DTagMustHaveValue,
 		policies.RejectEventsWithBase64Media,
 		eventIPRateLimiter(
 			chatRelayLimits.EventIPLimiterTokensPerInterval,
 			time.Minute*time.Duration(chatRelayLimits.EventIPLimiterInterval),
 			chatRelayLimits.EventIPLimiterMaxTokens,
 		),
-		MustNotBeBlacklistedToPost,
-		MustBeInWotToPost,
-		EventMustBeChatRelated,
+		AuthorsMayDelete(chatDB,
+			MustNotBeBlacklistedToPost,
+			MustBeInWotToPost,
+			EventMustBeChatRelated,
+		),
 	)
 
 	chatRelay.RejectConnection = append(chatRelay.RejectConnection,
@@ -234,14 +235,14 @@ func initRelays(ctx context.Context) {
 	}
 
 	outboxRelay.RejectEvent = append(outboxRelay.RejectEvent,
-		TagsMustBeSafe,
+		DTagMustHaveValue,
 		policies.RejectEventsWithBase64Media,
 		eventIPRateLimiter(
 			outboxRelayLimits.EventIPLimiterTokensPerInterval,
 			time.Minute*time.Duration(outboxRelayLimits.EventIPLimiterInterval),
 			outboxRelayLimits.EventIPLimiterMaxTokens,
 		),
-		MustBeWhitelistedToPost,
+		AuthorsMayDelete(outboxDB, MustBeWhitelistedToPost),
 	)
 
 	outboxRelay.RejectConnection = append(outboxRelay.RejectConnection,
@@ -274,7 +275,7 @@ func initRelays(ctx context.Context) {
 			return false, ext, size
 		}
 
-		return true, "only media signed by whitelisted pubkeys are allowed", 403
+		return true, notWhitelistedToUpload, http.StatusForbidden
 	})
 	guarded := http.NewServeMux()
 	guarded.Handle("/", guardBlossom(outboxRelay.Router()))
@@ -297,17 +298,19 @@ func initRelays(ctx context.Context) {
 	}
 
 	inboxRelay.RejectEvent = append(inboxRelay.RejectEvent,
-		TagsMustBeSafe,
+		DTagMustHaveValue,
 		policies.RejectEventsWithBase64Media,
 		eventIPRateLimiter(
 			inboxRelayLimits.EventIPLimiterTokensPerInterval,
 			time.Minute*time.Duration(inboxRelayLimits.EventIPLimiterInterval),
 			inboxRelayLimits.EventIPLimiterMaxTokens,
 		),
-		OnlyGiftWrappedDMs,
-		MustNotBeBlacklistedToPost,
-		MustBeInWotToPost,
-		MustTagWhitelistedPubKey,
+		AuthorsMayDelete(inboxDB,
+			OnlyGiftWrappedDMs,
+			MustNotBeBlacklistedToPost,
+			MustBeInWotToPost,
+			MustTagWhitelistedPubKey,
+		),
 	)
 
 	inboxRelay.RejectConnection = append(inboxRelay.RejectConnection,

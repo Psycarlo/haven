@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fiatjaf/eventstore"
 	"github.com/fiatjaf/eventstore/badger"
 	"github.com/fiatjaf/eventstore/lmdb"
 	"github.com/nbd-wtf/go-nostr"
@@ -40,8 +41,13 @@ func onEachEngine(t *testing.T, test func(t *testing.T, store *relayStore)) {
 	}
 }
 
+// signedEvent counts small dates from a recent one: Badger's index of tags mixes up
+// values and dates, which only shows with dates like those in production.
 func signedEvent(t *testing.T, secret string, kind int, createdAt nostr.Timestamp, content string, tags ...nostr.Tag) *nostr.Event {
 	t.Helper()
+	if createdAt < 1_000_000 {
+		createdAt += 1_782_000_000
+	}
 	event := &nostr.Event{Kind: kind, CreatedAt: createdAt, Content: content, Tags: tags}
 	if err := event.Sign(secret); err != nil {
 		t.Fatal(err)
@@ -273,4 +279,148 @@ func TestLargeLimits(t *testing.T) {
 			}
 		}
 	})
+}
+
+// Badger finds "card-10" when it's asked for "card-1".
+func TestAddressesThatStartAlike(t *testing.T) {
+	onEachEngine(t, func(t *testing.T, store *relayStore) {
+		secret, pubkey := newKey(t)
+		card := func(createdAt nostr.Timestamp, d string) *nostr.Event {
+			return signedEvent(t, secret, 30302, createdAt, d, nostr.Tag{"d", d})
+		}
+		deletion := func(createdAt nostr.Timestamp, d string) *nostr.Event {
+			return signedEvent(t, secret, nostr.KindDeletion, createdAt, "", nostr.Tag{"a", "30302:" + pubkey + ":" + d})
+		}
+		contents := func() []string {
+			var contents []string
+			err := eachEvent(context.Background(), store, nostr.Filter{Kinds: []int{30302}}, func(event *nostr.Event) error {
+				contents = append(contents, event.Content)
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			slices.Sort(contents)
+			return contents
+		}
+
+		for i := range 12 {
+			save(t, store, card(nostr.Timestamp(1000+i%5), fmt.Sprintf("card-%d", i+1)))
+		}
+		save(t, store, deletion(1010, "card-1"), deletion(1011, "card-10"), deletion(1012, "card-11"))
+		save(t, store, card(1020, "card"), signedEvent(t, secret, 30302, 1021, "no d"))
+		want := []string{"card", "card-12", "card-2", "card-3", "card-4", "card-5", "card-6", "card-7", "card-8", "card-9", "no d"}
+		if got := contents(); !slices.Equal(got, want) {
+			t.Errorf("stored %q, want %q", got, want)
+		}
+		if err := publish(store, card(1009, "card-1")); !errors.Is(err, errDeleted) {
+			t.Errorf("a deleted card was accepted: %v", err)
+		}
+		save(t, store, card(1013, "card-1"))
+	})
+}
+
+// LMDB used to keep each copy, and a deletion only removed one.
+func TestEventsSentTwice(t *testing.T) {
+	onEachEngine(t, func(t *testing.T, store *relayStore) {
+		secret, _ := newKey(t)
+		note := signedEvent(t, secret, nostr.KindTextNote, 1000, "note")
+		save(t, store, note)
+		if err := publish(store, note); !errors.Is(err, eventstore.ErrDupEvent) {
+			t.Errorf("sending it again answered %v", err)
+		}
+		if count, err := store.CountEvents(context.Background(), nostr.Filter{}); err != nil || count != 1 {
+			t.Errorf("%d events are stored (%v)", count, err)
+		}
+		save(t, store, signedEvent(t, secret, nostr.KindDeletion, 1001, "", nostr.Tag{"e", note.ID}))
+		if left := stored(t, store, nostr.Filter{Kinds: []int{nostr.KindTextNote}}); len(left) != 0 {
+			t.Error("the deletion left a copy")
+		}
+	})
+}
+
+// Databases from before there was a relayStore can hold both.
+func TestDeletionsSentAgain(t *testing.T) {
+	onEachEngine(t, func(t *testing.T, store *relayStore) {
+		secret, _ := newKey(t)
+		note := signedEvent(t, secret, nostr.KindTextNote, 1000, "note")
+		deletion := signedEvent(t, secret, nostr.KindDeletion, 1001, "", nostr.Tag{"e", note.ID})
+		for _, event := range []*nostr.Event{note, deletion} {
+			if err := store.DBBackend.SaveEvent(context.Background(), event); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := publish(store, deletion); !errors.Is(err, eventstore.ErrDupEvent) {
+			t.Errorf("sending the deletion again answered %v", err)
+		}
+		if isStored(t, store, note) {
+			t.Error("the note is still there")
+		}
+	})
+}
+
+func TestDeletionsRemoveEveryOldVersion(t *testing.T) {
+	onEachEngine(t, func(t *testing.T, store *relayStore) {
+		secret, pubkey := newKey(t)
+		for i := range 3 {
+			profile := signedEvent(t, secret, nostr.KindProfileMetadata, nostr.Timestamp(1000+i), "{}")
+			if err := store.DBBackend.SaveEvent(context.Background(), profile); err != nil {
+				t.Fatal(err)
+			}
+		}
+		save(t, store, signedEvent(t, secret, nostr.KindDeletion, 1001, "", nostr.Tag{"a", "0:" + pubkey + ":"}))
+		if left := stored(t, store, nostr.Filter{Kinds: []int{nostr.KindProfileMetadata}}); len(left) != 1 {
+			t.Errorf("%d versions are left, want only the one newer than the deletion", len(left))
+		}
+	})
+}
+
+func TestDeletionsKeepDeletions(t *testing.T) {
+	onEachEngine(t, func(t *testing.T, store *relayStore) {
+		secret, _ := newKey(t)
+		note := signedEvent(t, secret, nostr.KindTextNote, 1000, "note")
+		deletion := signedEvent(t, secret, nostr.KindDeletion, 1001, "", nostr.Tag{"e", note.ID})
+		save(t, store, note, deletion, signedEvent(t, secret, nostr.KindDeletion, 1002, "", nostr.Tag{"e", deletion.ID}))
+		if !isStored(t, store, deletion) {
+			t.Error("a deletion was deleted, so the note can come back")
+		}
+	})
+}
+
+func TestQueriesByTagAreExact(t *testing.T) {
+	onEachEngine(t, func(t *testing.T, store *relayStore) {
+		secret, _ := newKey(t)
+		note := signedEvent(t, secret, nostr.KindTextNote, 1000, "", nostr.Tag{"t", "nostr"})
+		save(t, store, note, signedEvent(t, secret, nostr.KindTextNote, 1001, "", nostr.Tag{"t", "nostr-dev"}))
+		events, err := store.QueryEvents(context.Background(), nostr.Filter{Tags: nostr.TagMap{"t": []string{"nostr"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for event := range events {
+			ids = append(ids, event.ID)
+		}
+		if !slices.Equal(ids, []string{note.ID}) {
+			t.Errorf("got %d events for a tag only one has", len(ids))
+		}
+	})
+}
+
+// repeating answers every page with the same events, whatever is asked.
+type repeating []*nostr.Event
+
+func (r repeating) QueryEvents(context.Context, nostr.Filter) (chan *nostr.Event, error) {
+	events := make(chan *nostr.Event, len(r))
+	for _, event := range r {
+		events <- event
+	}
+	close(events)
+	return events, nil
+}
+
+func TestEachEventEndsWithoutAnOrder(t *testing.T) {
+	db := repeating{{ID: "a", CreatedAt: 3}, {ID: "b", CreatedAt: 1}, {ID: "c", CreatedAt: 2}}
+	if err := eachEvent(context.Background(), db, nostr.Filter{}, func(*nostr.Event) error { return nil }); err == nil {
+		t.Error("events in no order were taken for complete")
+	}
 }
