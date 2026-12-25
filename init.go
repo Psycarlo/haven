@@ -1,12 +1,10 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"io"
-	"log/slog"
+	"log"
 	"net/http"
-	"text/template"
+	"strings"
 	"time"
 
 	"github.com/fiatjaf/eventstore/badger"
@@ -17,29 +15,47 @@ import (
 	"github.com/nbd-wtf/go-nostr"
 )
 
+// getHTTPScheme returns the appropriate HTTP scheme based on the URL.
+// Returns "http://" for .onion domains (Tor), "https://" for regular domains.
+func getHTTPScheme(url string) string {
+	if strings.Contains(url, ".onion") {
+		return "http://"
+	}
+	return "https://"
+}
+
+// getWSScheme returns the appropriate WebSocket scheme based on the URL.
+// Returns "ws://" for .onion domains (Tor), "wss://" for regular domains.
+func getWSScheme(url string) string {
+	if strings.Contains(url, ".onion") {
+		return "ws://"
+	}
+	return "wss://"
+}
+
 var (
 	privateRelay = khatru.NewRelay()
-	privateDB    = newDBBackend("db/private")
+	privateDB    = newRelayStore("db/private")
 )
 
 var (
 	chatRelay = khatru.NewRelay()
-	chatDB    = newDBBackend("db/chat")
+	chatDB    = newRelayStore("db/chat")
 )
 
 var (
 	outboxRelay = khatru.NewRelay()
-	outboxDB    = newDBBackend("db/outbox")
+	outboxDB    = newRelayStore("db/outbox")
 )
 
 var (
 	inboxRelay = khatru.NewRelay()
-	inboxDB    = newDBBackend("db/inbox")
+	inboxDB    = newRelayStore("db/inbox")
 )
 
-var blossomDB = newDBBackend("db/blossom")
+var blossomDB = newRelayStore("db/blossom")
 
-var dbs = map[string]DBBackend{
+var dbs = map[string]*relayStore{
 	"blossom": blossomDB,
 	"chat":    chatDB,
 	"inbox":   inboxDB,
@@ -63,11 +79,20 @@ func newDBBackend(path string) DBBackend {
 	case "lmdb":
 		return newLMDBBackend(path)
 	case "badger":
-		return &badger.BadgerBackend{
-			Path: path,
-		}
+		return newBadgerBackend(path)
 	default:
 		return newLMDBBackend(path)
+	}
+}
+
+func newBadgerBackend(path string) *badger.BadgerBackend {
+	modifier, err := config.Badger.badgerOptionsModifier()
+	if err != nil {
+		log.Fatalf("invalid BadgerDB settings: %v", err)
+	}
+	return &badger.BadgerBackend{
+		Path:                  path,
+		BadgerOptionsModifier: modifier,
 	}
 }
 
@@ -106,12 +131,12 @@ func initRelays(ctx context.Context) {
 	initRelayLimits()
 
 	privateRelay.Info.Name = config.PrivateRelayName
-	privateRelay.Info.PubKey = nPubToPubkey(config.PrivateRelayNpub)
+	privateRelay.Info.PubKey = nPubToPubkey("PRIVATE_RELAY_NPUB", config.PrivateRelayNpub)
 	privateRelay.Info.Description = config.PrivateRelayDescription
 	privateRelay.Info.Icon = config.PrivateRelayIcon
 	privateRelay.Info.Version = config.RelayVersion
 	privateRelay.Info.Software = config.RelaySoftware
-	privateRelay.ServiceURL = "https://" + config.RelayURL + "/private"
+	privateRelay.ServiceURL = getHTTPScheme(config.RelayURL) + config.RelayURL + "/private"
 
 	if !privateRelayLimits.AllowEmptyFilters {
 		privateRelay.RejectFilter = append(privateRelay.RejectFilter, policies.NoEmptyFilters)
@@ -122,6 +147,7 @@ func initRelays(ctx context.Context) {
 	privateAccess(privateRelay)
 
 	privateRelay.RejectEvent = append(privateRelay.RejectEvent,
+		DTagMustHaveValue,
 		policies.RejectEventsWithBase64Media,
 		eventKeyOrIPRateLimiter(
 			privateRelayLimits.EventKeyLimiterTokensPerInterval,
@@ -131,7 +157,7 @@ func initRelays(ctx context.Context) {
 			time.Minute*time.Duration(privateRelayLimits.EventIPLimiterInterval),
 			privateRelayLimits.EventIPLimiterMaxTokens,
 		),
-		MustBeWhitelistedToPost,
+		AuthorsMayDelete(privateDB, MustBeWhitelistedToPost),
 	)
 
 	privateRelay.RejectConnection = append(privateRelay.RejectConnection,
@@ -144,40 +170,17 @@ func initRelays(ctx context.Context) {
 
 	privateRelay.OnConnect = append(privateRelay.OnConnect, khatru.RequestAuth)
 
-	privateRelay.StoreEvent = append(privateRelay.StoreEvent, privateDB.SaveEvent)
-	privateRelay.QueryEvents = append(privateRelay.QueryEvents, privateDB.QueryEvents)
-	privateRelay.DeleteEvent = append(privateRelay.DeleteEvent, privateDB.DeleteEvent)
-	privateRelay.CountEvents = append(privateRelay.CountEvents, privateDB.CountEvents)
-	privateRelay.ReplaceEvent = append(privateRelay.ReplaceEvent, privateDB.ReplaceEvent)
+	privateDB.attach(privateRelay)
 
-	mux := privateRelay.Router()
-
-	mux.HandleFunc("GET /private", func(w http.ResponseWriter, r *http.Request) {
-		tmpl := template.Must(template.ParseFiles("templates/index.html"))
-		data := struct {
-			RelayName        string
-			RelayPubkey      string
-			RelayDescription string
-			RelayURL         string
-		}{
-			RelayName:        config.PrivateRelayName,
-			RelayPubkey:      nPubToPubkey(config.PrivateRelayNpub),
-			RelayDescription: config.PrivateRelayDescription,
-			RelayURL:         "wss://" + config.RelayURL + "/private",
-		}
-		err := tmpl.Execute(w, data)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-		}
-	})
+	privateRelay.Router().HandleFunc("GET /private", landingPage(privateRelay, "/private"))
 
 	chatRelay.Info.Name = config.ChatRelayName
-	chatRelay.Info.PubKey = nPubToPubkey(config.ChatRelayNpub)
+	chatRelay.Info.PubKey = nPubToPubkey("CHAT_RELAY_NPUB", config.ChatRelayNpub)
 	chatRelay.Info.Description = config.ChatRelayDescription
 	chatRelay.Info.Icon = config.ChatRelayIcon
 	chatRelay.Info.Version = config.RelayVersion
 	chatRelay.Info.Software = config.RelaySoftware
-	chatRelay.ServiceURL = "https://" + config.RelayURL + "/chat"
+	chatRelay.ServiceURL = getHTTPScheme(config.RelayURL) + config.RelayURL + "/chat"
 
 	if !chatRelayLimits.AllowEmptyFilters {
 		chatRelay.RejectFilter = append(chatRelay.RejectFilter, policies.NoEmptyFilters)
@@ -188,15 +191,18 @@ func initRelays(ctx context.Context) {
 	chatAccess(chatRelay)
 
 	chatRelay.RejectEvent = append(chatRelay.RejectEvent,
+		DTagMustHaveValue,
 		policies.RejectEventsWithBase64Media,
 		eventIPRateLimiter(
 			chatRelayLimits.EventIPLimiterTokensPerInterval,
 			time.Minute*time.Duration(chatRelayLimits.EventIPLimiterInterval),
 			chatRelayLimits.EventIPLimiterMaxTokens,
 		),
-		MustNotBeBlacklistedToPost,
-		MustBeInWotToPost,
-		EventMustBeChatRelated,
+		AuthorsMayDelete(chatDB,
+			MustNotBeBlacklistedToPost,
+			MustBeInWotToPost,
+			EventMustBeChatRelated,
+		),
 	)
 
 	chatRelay.RejectConnection = append(chatRelay.RejectConnection,
@@ -209,40 +215,17 @@ func initRelays(ctx context.Context) {
 
 	chatRelay.OnConnect = append(chatRelay.OnConnect, khatru.RequestAuth)
 
-	chatRelay.StoreEvent = append(chatRelay.StoreEvent, chatDB.SaveEvent)
-	chatRelay.QueryEvents = append(chatRelay.QueryEvents, chatDB.QueryEvents)
-	chatRelay.DeleteEvent = append(chatRelay.DeleteEvent, chatDB.DeleteEvent)
-	chatRelay.CountEvents = append(chatRelay.CountEvents, chatDB.CountEvents)
-	chatRelay.ReplaceEvent = append(chatRelay.ReplaceEvent, chatDB.ReplaceEvent)
+	chatDB.attach(chatRelay)
 
-	mux = chatRelay.Router()
-
-	mux.HandleFunc("GET /chat", func(w http.ResponseWriter, r *http.Request) {
-		tmpl := template.Must(template.ParseFiles("templates/index.html"))
-		data := struct {
-			RelayName        string
-			RelayPubkey      string
-			RelayDescription string
-			RelayURL         string
-		}{
-			RelayName:        config.ChatRelayName,
-			RelayPubkey:      nPubToPubkey(config.ChatRelayNpub),
-			RelayDescription: config.ChatRelayDescription,
-			RelayURL:         "wss://" + config.RelayURL + "/chat",
-		}
-		err := tmpl.Execute(w, data)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-		}
-	})
+	chatRelay.Router().HandleFunc("GET /chat", landingPage(chatRelay, "/chat"))
 
 	outboxRelay.Info.Name = config.OutboxRelayName
-	outboxRelay.Info.PubKey = nPubToPubkey(config.OutboxRelayNpub)
+	outboxRelay.Info.PubKey = nPubToPubkey("OUTBOX_RELAY_NPUB", config.OutboxRelayNpub)
 	outboxRelay.Info.Description = config.OutboxRelayDescription
 	outboxRelay.Info.Icon = config.OutboxRelayIcon
 	outboxRelay.Info.Version = config.RelayVersion
 	outboxRelay.Info.Software = config.RelaySoftware
-	outboxRelay.ServiceURL = "https://" + config.RelayURL
+	outboxRelay.ServiceURL = getHTTPScheme(config.RelayURL) + config.RelayURL
 
 	if !outboxRelayLimits.AllowEmptyFilters {
 		outboxRelay.RejectFilter = append(outboxRelay.RejectFilter, policies.NoEmptyFilters)
@@ -252,13 +235,14 @@ func initRelays(ctx context.Context) {
 	}
 
 	outboxRelay.RejectEvent = append(outboxRelay.RejectEvent,
+		DTagMustHaveValue,
 		policies.RejectEventsWithBase64Media,
 		eventIPRateLimiter(
 			outboxRelayLimits.EventIPLimiterTokensPerInterval,
 			time.Minute*time.Duration(outboxRelayLimits.EventIPLimiterInterval),
 			outboxRelayLimits.EventIPLimiterMaxTokens,
 		),
-		MustBeWhitelistedToPost,
+		AuthorsMayDelete(outboxDB, MustBeWhitelistedToPost),
 	)
 
 	outboxRelay.RejectConnection = append(outboxRelay.RejectConnection,
@@ -269,74 +253,42 @@ func initRelays(ctx context.Context) {
 		),
 	)
 
-	outboxRelay.StoreEvent = append(outboxRelay.StoreEvent, outboxDB.SaveEvent, func(ctx context.Context, event *nostr.Event) error {
+	outboxDB.attach(outboxRelay)
+	outboxRelay.StoreEvent = append(outboxRelay.StoreEvent, func(ctx context.Context, event *nostr.Event) error {
 		go blast(ctx, event)
 		return nil
 	})
-	outboxRelay.QueryEvents = append(outboxRelay.QueryEvents, outboxDB.QueryEvents)
-	outboxRelay.DeleteEvent = append(outboxRelay.DeleteEvent, outboxDB.DeleteEvent)
-	outboxRelay.CountEvents = append(outboxRelay.CountEvents, outboxDB.CountEvents)
-	outboxRelay.ReplaceEvent = append(outboxRelay.ReplaceEvent, outboxDB.ReplaceEvent)
 
-	mux = outboxRelay.Router()
-
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+	outboxPage := landingPage(outboxRelay, "/outbox")
+	outboxRelay.Router().HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		tmpl := template.Must(template.ParseFiles("templates/index.html"))
-		data := struct {
-			RelayName        string
-			RelayPubkey      string
-			RelayDescription string
-			RelayURL         string
-		}{
-			RelayName:        config.OutboxRelayName,
-			RelayPubkey:      nPubToPubkey(config.OutboxRelayNpub),
-			RelayDescription: config.OutboxRelayDescription,
-			RelayURL:         "wss://" + config.RelayURL + "/outbox",
-		}
-		err := tmpl.Execute(w, data)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-		}
+		outboxPage(w, r)
 	})
 
-	bl := blossom.New(outboxRelay, "https://"+config.RelayURL)
-	bl.Store = blossom.EventStoreBlobIndexWrapper{Store: blossomDB, ServiceURL: bl.ServiceURL}
-	bl.StoreBlob = append(bl.StoreBlob, func(ctx context.Context, sha256 string, ext string, body []byte) error {
-		slog.Debug("storing blob", "sha256", sha256, "ext", ext)
-		file, err := fs.Create(config.BlossomPath + sha256)
-		if err != nil {
-			return err
-		}
-		if _, err := io.Copy(file, bytes.NewReader(body)); err != nil {
-			return err
-		}
-		return nil
-	})
-	bl.LoadBlob = append(bl.LoadBlob, func(ctx context.Context, sha256 string, ext string) (io.ReadSeeker, error) {
-		slog.Debug("loading blob", "sha256", sha256, "ext", ext)
-		return fs.Open(config.BlossomPath + sha256)
-	})
-	bl.DeleteBlob = append(bl.DeleteBlob, func(ctx context.Context, sha256 string, ext string) error {
-		slog.Debug("deleting blob", "sha256", sha256, "ext", ext)
-		return fs.Remove(config.BlossomPath + sha256)
-	})
+	bl := blossom.New(outboxRelay, getHTTPScheme(config.RelayURL)+config.RelayURL)
+	bl.Store = blossom.EventStoreBlobIndexWrapper{Store: blobIndex{blossomDB}, ServiceURL: bl.ServiceURL}
+	bl.StoreBlob = append(bl.StoreBlob, storeBlob)
+	bl.LoadBlob = append(bl.LoadBlob, loadBlob)
+	bl.DeleteBlob = append(bl.DeleteBlob, deleteBlob)
 	bl.RejectUpload = append(bl.RejectUpload, func(ctx context.Context, event *nostr.Event, size int, ext string) (bool, string, int) {
 		if config.WhitelistedPubKeys.Has(event.PubKey) {
 			return false, ext, size
 		}
 
-		return true, "only media signed by whitelisted pubkeys are allowed", 403
+		return true, notWhitelistedToUpload, http.StatusForbidden
 	})
+	guarded := http.NewServeMux()
+	guarded.Handle("/", guardBlossom(outboxRelay.Router()))
+	outboxRelay.SetRouter(guarded)
 	migrateBlossomMetadata(ctx, bl)
 
 	inboxRelay.Info.Name = config.InboxRelayName
-	inboxRelay.Info.PubKey = nPubToPubkey(config.InboxRelayNpub)
+	inboxRelay.Info.PubKey = nPubToPubkey("INBOX_RELAY_NPUB", config.InboxRelayNpub)
 	inboxRelay.Info.Description = config.InboxRelayDescription
 	inboxRelay.Info.Icon = config.InboxRelayIcon
 	inboxRelay.Info.Version = config.RelayVersion
 	inboxRelay.Info.Software = config.RelaySoftware
-	inboxRelay.ServiceURL = "https://" + config.RelayURL + "/inbox"
+	inboxRelay.ServiceURL = getHTTPScheme(config.RelayURL) + config.RelayURL + "/inbox"
 
 	if !inboxRelayLimits.AllowEmptyFilters {
 		inboxRelay.RejectFilter = append(inboxRelay.RejectFilter, policies.NoEmptyFilters)
@@ -346,16 +298,19 @@ func initRelays(ctx context.Context) {
 	}
 
 	inboxRelay.RejectEvent = append(inboxRelay.RejectEvent,
+		DTagMustHaveValue,
 		policies.RejectEventsWithBase64Media,
 		eventIPRateLimiter(
 			inboxRelayLimits.EventIPLimiterTokensPerInterval,
 			time.Minute*time.Duration(inboxRelayLimits.EventIPLimiterInterval),
 			inboxRelayLimits.EventIPLimiterMaxTokens,
 		),
-		OnlyGiftWrappedDMs,
-		MustNotBeBlacklistedToPost,
-		MustBeInWotToPost,
-		MustTagWhitelistedPubKey,
+		AuthorsMayDelete(inboxDB,
+			OnlyGiftWrappedDMs,
+			MustNotBeBlacklistedToPost,
+			MustBeInWotToPost,
+			MustTagWhitelistedPubKey,
+		),
 	)
 
 	inboxRelay.RejectConnection = append(inboxRelay.RejectConnection,
@@ -366,31 +321,7 @@ func initRelays(ctx context.Context) {
 		),
 	)
 
-	inboxRelay.StoreEvent = append(inboxRelay.StoreEvent, inboxDB.SaveEvent)
-	inboxRelay.QueryEvents = append(inboxRelay.QueryEvents, inboxDB.QueryEvents)
-	inboxRelay.DeleteEvent = append(inboxRelay.DeleteEvent, inboxDB.DeleteEvent)
-	inboxRelay.CountEvents = append(inboxRelay.CountEvents, inboxDB.CountEvents)
-	inboxRelay.ReplaceEvent = append(inboxRelay.ReplaceEvent, inboxDB.ReplaceEvent)
+	inboxDB.attach(inboxRelay)
 
-	mux = inboxRelay.Router()
-
-	mux.HandleFunc("GET /inbox", func(w http.ResponseWriter, r *http.Request) {
-		tmpl := template.Must(template.ParseFiles("templates/index.html"))
-		data := struct {
-			RelayName        string
-			RelayPubkey      string
-			RelayDescription string
-			RelayURL         string
-		}{
-			RelayName:        config.InboxRelayName,
-			RelayPubkey:      nPubToPubkey(config.InboxRelayNpub),
-			RelayDescription: config.InboxRelayDescription,
-			RelayURL:         "wss://" + config.RelayURL + "/inbox",
-		}
-		err := tmpl.Execute(w, data)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-		}
-	})
-
+	inboxRelay.Router().HandleFunc("GET /inbox", landingPage(inboxRelay, "/inbox"))
 }

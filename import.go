@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"log/slog"
 	"os"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fiatjaf/eventstore"
@@ -17,26 +20,33 @@ import (
 
 const layout = "2006-01-02"
 
-func ensureImportRelays() {
-	nErrors := 0
+// ensureImportRelays connects to the import relays, and tells whether any could be reached.
+func ensureImportRelays() bool {
+	var failed atomic.Int64
+	var connecting sync.WaitGroup
 	log.Println("🧪 Testing import relays")
 	for _, relay := range config.ImportSeedRelays {
-		if _, err := pool.EnsureRelay(relay); err != nil {
-			nErrors++
-			slog.Error("🚫 Error connecting to relay", "relay", relay, "error", err)
-		} else {
-			slog.Debug("✅ Connected to relay", "relay", relay)
-		}
+		connecting.Go(func() {
+			if _, err := pool.EnsureRelay(relay); err != nil {
+				failed.Add(1)
+				slog.Error("🚫 Error connecting to relay", "relay", relay, "error", err)
+			} else {
+				slog.Debug("✅ Connected to relay", "relay", relay)
+			}
+		})
 	}
-	if nErrors == 0 {
+	connecting.Wait()
+	switch int(failed.Load()) {
+	case 0:
 		slog.Info("✅ All relays connected successfully")
-	} else if nErrors == len(config.ImportSeedRelays) {
+	case len(config.ImportSeedRelays):
 		slog.Error("🚫 Unable to connect to any import relays, check your connectivity and relays_import.json file")
-		os.Exit(1)
-	} else {
+		return false
+	default:
 		slog.Warn("⚠️ Some relays failed to connect, proceeding, but this may cause issues")
 		slog.Info("ℹ️ If you always see this message during startup, consider removing the relays that are not working from your relays_import.json file")
 	}
+	return true
 }
 
 func runImport(ctx context.Context) {
@@ -106,7 +116,10 @@ func importOwnerNotes(ctx context.Context) {
 					slog.Debug("🚫 skipping event from blacklisted pubkey", "pubkey", ev.PubKey, "id", ev.ID)
 					continue
 				}
-				if err := wdb.Publish(ctx, *ev.Event); err != nil {
+				if err := wdb.Publish(ctx, *ev.Event); errors.Is(err, errDeleted) {
+					slog.Debug("🚫 skipping deleted event", "id", ev.ID)
+					continue
+				} else if err != nil {
 					log.Println("🚫  error importing note", ev.ID, ":", err)
 					nFailedImportNotes++
 				}
@@ -150,8 +163,6 @@ func importTaggedNotes(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	wdbInbox := eventstore.RelayWrapper{Store: inboxDB}
-	wdbChat := eventstore.RelayWrapper{Store: chatDB}
 	filter := nostr.Filter{
 		Tags: nostr.TagMap{
 			"p": config.WhitelistedPubKeys.List(),
@@ -167,29 +178,18 @@ func importTaggedNotes(ctx context.Context) {
 				break // Stop the loop on timeout
 			}
 
-			if config.BlacklistedPubKeys.Has(ev.PubKey) {
-				slog.Debug("🚫 skipping tagged event from blacklisted pubkey", "pubkey", ev.PubKey, "id", ev.ID)
+			db, wanted := storeForTagged(ctx, ev.Event)
+			if !wanted {
 				continue
 			}
-
-			if !wot.GetInstance().Has(ctx, ev.PubKey) && ev.Kind != nostr.KindGiftWrap {
+			if err := db.Publish(ctx, *ev.Event); errors.Is(err, errDeleted) {
+				slog.Debug("🚫 skipping deleted event", "id", ev.ID)
+				continue
+			} else if err != nil {
+				log.Println("🚫 error importing tagged note", ev.ID, ":", err)
 				continue
 			}
-			for tag := range ev.Tags.FindAll("p") {
-				if len(tag) < 2 {
-					continue
-				}
-				if config.WhitelistedPubKeys.Has(tag[1]) {
-					dbToWrite := wdbInbox
-					if ev.Kind == nostr.KindGiftWrap {
-						dbToWrite = wdbChat
-					}
-					if err := dbToWrite.Publish(ctx, *ev.Event); err != nil {
-						log.Println("🚫 error importing tagged note", ev.ID, ":", err)
-					}
-					taggedImportedNotes++
-				}
-			}
+			taggedImportedNotes++
 		}
 		close(done)
 	}()
@@ -202,86 +202,4 @@ func importTaggedNotes(ctx context.Context) {
 	}
 
 	log.Println("✅ tagged import complete")
-}
-
-func subscribeInboxAndChat(ctx context.Context) {
-	wdbInbox := eventstore.RelayWrapper{Store: inboxDB}
-	wdbChat := eventstore.RelayWrapper{Store: chatDB}
-	startTime := nostr.Timestamp(time.Now().Add(-time.Minute * 5).Unix())
-	filter := nostr.Filter{
-		Tags: nostr.TagMap{
-			"p": config.WhitelistedPubKeys.List(),
-		},
-		Since: &startTime,
-	}
-
-	log.Println("📢 subscribing to inbox")
-
-	for ev := range pool.SubscribeMany(ctx, config.ImportSeedRelays, filter) {
-		if config.BlacklistedPubKeys.Has(ev.PubKey) {
-			slog.Debug("🚫discarding imported note from blacklisted pubkey", "pubkey", ev.PubKey, "id", ev.ID)
-			continue
-		}
-		if !wot.GetInstance().Has(ctx, ev.PubKey) && ev.Kind != nostr.KindGiftWrap {
-			continue
-		}
-		for tag := range ev.Tags.FindAll("p") {
-			if len(tag) < 2 {
-				continue
-			}
-			if config.WhitelistedPubKeys.Has(tag[1]) {
-				dbToPublish := wdbInbox
-				if ev.Kind == nostr.KindGiftWrap {
-					dbToPublish = wdbChat
-				}
-
-				slog.Debug("ℹ️ importing event", "kind", ev.Kind, "id", ev.ID, "relay", ev.Relay.URL)
-
-				if isDuplicate(ctx, dbToPublish, ev.Event) {
-					slog.Debug("ℹ️ skipping duplicate event", "id", ev.ID)
-					break // Avoid re-importing duplicates
-				}
-
-				if err := dbToPublish.Publish(ctx, *ev.Event); err != nil {
-					log.Println("🚫 error importing tagged note", ev.ID, ":", "from relay", ev.Relay.URL, ":", err)
-					break
-				}
-
-				switch ev.Kind {
-				case nostr.KindTextNote:
-					log.Println("📰 new note in your inbox")
-				case nostr.KindReaction:
-					log.Println(ev.Content, "new reaction in your inbox")
-				case nostr.KindZap:
-					log.Println("⚡️ new zap in your inbox")
-				case nostr.KindEncryptedDirectMessage:
-					log.Println("🔒✉️ new encrypted message in your inbox")
-				case nostr.KindGiftWrap:
-					log.Println("🎁🔒️✉️ new gift-wrapped message in your chat relay")
-				case nostr.KindRepost:
-					log.Println("🔁 new repost in your inbox")
-				case nostr.KindFollowList:
-					// do nothing
-				default:
-					log.Println("📦 new event kind", ev.Kind, "event in your inbox")
-				}
-			}
-		}
-	}
-}
-
-func isDuplicate(ctx context.Context, db eventstore.RelayWrapper, event *nostr.Event) bool {
-	filter := nostr.Filter{
-		IDs:   []string{event.ID},
-		Since: &event.CreatedAt,
-		Limit: 1,
-	}
-
-	events, err := db.QuerySync(ctx, filter)
-	if err != nil {
-		log.Println("🚫 error querying for event", event.ID, ":", err)
-		return false
-	}
-
-	return len(events) > 0
 }

@@ -27,6 +27,51 @@ func MustBeInWotToQuery(ctx context.Context, _ nostr.Filter) (bool, string) {
 	return false, ""
 }
 
+// DTagMustHaveValue refuses events with a "d" tag of one item: khatru reads the
+// second one before storing the event, and the whole relay crashes without it.
+func DTagMustHaveValue(_ context.Context, event *nostr.Event) (bool, string) {
+	for _, tag := range event.Tags {
+		if len(tag) == 1 && tag[0] == "d" {
+			return true, "invalid: the \"d\" tag needs a value"
+		}
+	}
+	return false, ""
+}
+
+type eventPolicy = func(ctx context.Context, event *nostr.Event) (reject bool, msg string)
+
+// AuthorsMayDelete makes an exception to a relay's policies: people may delete what
+// they wrote (NIP-09), also when they may not write there, or not anymore. Others
+// only learn that an event is stored when the policies let them write.
+func AuthorsMayDelete(store *relayStore, policies ...eventPolicy) eventPolicy {
+	return func(ctx context.Context, event *nostr.Event) (bool, string) {
+		var own, others bool
+		if event.Kind == nostr.KindDeletion {
+			targets, err := store.targets(ctx, event)
+			if err != nil {
+				return true, "error: " + err.Error()
+			}
+			for _, target := range targets {
+				// Deleting a deletion has no effect, so it's no reason for an exception.
+				own = own || (target.PubKey == event.PubKey && target.Kind != nostr.KindDeletion)
+				others = others || target.PubKey != event.PubKey
+			}
+			if own && !others {
+				return false, ""
+			}
+		}
+		for _, policy := range policies {
+			if reject, msg := policy(ctx, event); reject {
+				return true, msg
+			}
+		}
+		if others {
+			return true, "blocked: you are not the author of this event"
+		}
+		return false, ""
+	}
+}
+
 func MustBeWhitelistedToPost(ctx context.Context, event *nostr.Event) (bool, string) {
 	// Event from a whitelisted pubkey can always be posted, even if the user is not authenticated
 	if config.WhitelistedPubKeys.Has(event.PubKey) {

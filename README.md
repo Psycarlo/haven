@@ -6,6 +6,9 @@
 >
 > - **Fixes:** live events and COUNT on `/private` and `/chat` only reach clients allowed to read them, and rate limits use the
 >   real client address, believing `X-Forwarded-For` only from `TRUSTED_PROXIES`.
+> - **Deletions are kept:** deleted events are refused when they're sent again, also by the import, and each replaceable event has
+>   one version.
+> - **Startup:** the outbox and private relays answer at once. `/chat` and `/inbox` take connections when the web of trust is built.
 > - `RELAYS`, to run only some of the four relays: `RELAYS=private` for a team relay.
 > - Rate limits per logged-in key on `/private` (`PRIVATE_RELAY_EVENT_KEY_LIMITER_*`), so people behind one address don't share one.
 > - Whitelist and blacklist changes apply without a restart (`LISTS_RELOAD_INTERVAL`).
@@ -465,6 +468,20 @@ Despite the large default value, on most modern systems LMDB will only use the d
 defines an upper limit for the database size. For more information about LMDB’s map size, refer to the
 [LMDB documentation](http://www.lmdb.tech/doc/group__mdb.html#gaa2506ec8dab3d969b0e609cd82e619e5).
 
+### Running on low-memory hardware (BadgerDB)
+
+Haven opens five BadgerDB instances (private, chat, outbox, inbox and blossom). BadgerDB's defaults are sized for a
+dedicated database server (64 MB memtables, a 256 MB block cache, 4 compactors, ...) and are applied to each of the five,
+so an idle Haven can reserve far more memory than its few-megabyte databases need.
+
+Set `BADGER_PROFILE=low-memory` to use small memtables and caches (8 MB x 2 memtables, 16 MB block cache, 2 compactors,
+64 MB value log files). The default profile keeps BadgerDB's defaults, so nothing changes unless you opt in.
+Individual values can be overridden with `BADGER_MEMTABLE_SIZE_MB`, `BADGER_NUM_MEMTABLES`, `BADGER_BLOCK_CACHE_MB`,
+`BADGER_INDEX_CACHE_MB`, `BADGER_NUM_COMPACTORS`, `BADGER_VALUE_LOG_FILE_SIZE_MB` and `BADGER_NUM_LEVEL_ZERO_TABLES`
+(all per database; `0` keeps the profile or BadgerDB default).
+
+For a hard ceiling on the Go heap you can additionally set `GOMEMLIMIT` (for example `GOMEMLIMIT=96MiB`).
+
 ### Migrating from databases created in older versions of Haven
 
 Haven uses [Khatru's event store](https://github.com/fiatjaf/eventstore) to store notes. The way events are stored evolves 
@@ -493,6 +510,9 @@ but anyone can view the hosted images and videos.
 
 Media files are stored in the file system based on the `BLOSSOM_PATH` environment variable set in the `.env` file. 
 The default path is `./blossom`.
+
+Earlier versions stored them next to that folder, as `blossom<sha256>`, unless the path ended with a slash. Those files
+are still served, and you can move them into the folder without the `blossom` in front of their names.
 
 ## Cloud Backups
 

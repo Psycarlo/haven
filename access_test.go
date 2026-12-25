@@ -73,14 +73,21 @@ func connect(t *testing.T, url, secret string) *testClient {
 	}
 	t.Cleanup(func() { _ = relay.Close() })
 	client := &testClient{relay: relay, secret: secret}
-	if secret == "" {
-		return client
+	if secret != "" {
+		client.logIn(t, secret)
 	}
-	// The challenge arrives right after connecting; retry until it has.
+	return client
+}
+
+func (c *testClient) logIn(t *testing.T, secret string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// The challenge arrives on its own; retry until it has.
 	for {
-		err := relay.Auth(ctx, func(event *nostr.Event) error { return event.Sign(secret) })
+		err := c.relay.Auth(ctx, func(event *nostr.Event) error { return event.Sign(secret) })
 		if err == nil {
-			return client
+			return
 		}
 		if ctx.Err() != nil {
 			t.Fatalf("auth: %v", err)

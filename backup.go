@@ -184,16 +184,23 @@ func startPeriodicCloudBackups(ctx context.Context) {
 		return
 	}
 
-	ticker := time.NewTicker(time.Duration(config.BackupIntervalHours) * time.Hour)
-	defer ticker.Stop()
+	interval := time.Duration(config.BackupIntervalHours) * time.Hour
+	if interval <= 0 {
+		log.Printf("⚠️ Cloud backup disabled: BACKUP_INTERVAL_HOURS is %d", config.BackupIntervalHours)
+		return
+	}
 
 	zipFileName := "haven_backup.zip"
+	timer := time.NewTimer(untilFirstBackup(interval))
+	defer timer.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
 
-		case <-ticker.C:
+		case <-timer.C:
+			timer.Reset(interval)
 			log.Println("⏰ starting periodic backup...")
 			if err := exportToZip(ctx, zipFileName); err != nil {
 				log.Println("🚫 error exporting to zip:", err)
@@ -203,6 +210,9 @@ func startPeriodicCloudBackups(ctx context.Context) {
 				log.Println("🚫 error uploading to cloud:", err)
 				continue
 			}
+			if err := os.WriteFile(lastBackupFile, []byte(time.Now().Format(time.RFC3339)+"\n"), 0o644); err != nil {
+				log.Println("🚫 error noting when the last backup was:", err)
+			}
 			// delete the file
 			err = os.Remove(zipFileName)
 			if err != nil {
@@ -210,6 +220,24 @@ func startPeriodicCloudBackups(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// lastBackupFile is changed after each periodic backup. It lives with the databases,
+// not in the bucket: a new server that has yet to be restored must not take its
+// turn, and replace the only good backup with an empty one.
+const lastBackupFile = "db/last_backup"
+
+// untilFirstBackup is how long to wait for the first backup after starting. It
+// counts from the last one, so a relay that restarts often is still backed up.
+func untilFirstBackup(interval time.Duration) time.Duration {
+	// Leaves the relay some time to start.
+	const soon = 5 * time.Minute
+
+	info, err := os.Stat(lastBackupFile)
+	if err != nil {
+		return interval
+	}
+	return min(max(time.Until(info.ModTime().Add(interval)), soon), interval)
 }
 
 func getCloudProvider() (cloud.Provider, error) {

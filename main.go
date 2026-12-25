@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/fiatjaf/khatru"
 	"github.com/nbd-wtf/go-nostr"
@@ -56,7 +58,9 @@ func main() {
 			runRestore(mainCtx)
 			return
 		case "import":
-			ensureImportRelays()
+			if !ensureImportRelays() {
+				os.Exit(1)
+			}
 			runImport(mainCtx)
 			return
 		case "help":
@@ -81,29 +85,13 @@ func main() {
 
 	// Only the chat and inbox relays reach out to public relays: for the web of
 	// trust, and to pull in events that tag whitelisted pubkeys.
-	usesPublicRelays := config.Relays["chat"] || config.Relays["inbox"]
-	if usesPublicRelays {
-		ensureImportRelays()
-		wotModel := wot.NewSimpleInMemory(
-			pool,
-			config.WhitelistedPubKeys.Set,
-			config.ImportSeedRelays,
-			config.WotDepth,
-			config.WotMinimumFollowers,
-			config.WotFetchTimeoutSeconds,
-		)
-		wot.Initialize(mainCtx, wotModel)
-	}
+	// That takes a while, so the other relays don't wait for it.
 	initRelays(mainCtx)
-
-	go func() {
-		if usesPublicRelays {
-			go subscribeInboxAndChat(mainCtx)
-			go wot.PeriodicRefresh(mainCtx, config.WotRefreshInterval)
-		}
-		go startPeriodicCloudBackups(mainCtx)
-		go watchPubkeyLists(mainCtx, config.ListsReloadInterval)
-	}()
+	if config.Relays["chat"] || config.Relays["inbox"] {
+		go followPublicRelays(mainCtx)
+	}
+	go startPeriodicCloudBackups(mainCtx)
+	go watchPubkeyLists(mainCtx, config.ListsReloadInterval)
 
 	http.Handle("GET /health", healthHandler(privateDB))
 	http.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.Dir("templates/static"))))
@@ -112,9 +100,43 @@ func main() {
 	addr := fmt.Sprintf("%s:%d", config.RelayBindAddress, config.RelayPort)
 
 	log.Printf("🔗 listening at %s", addr)
-	if err := http.ListenAndServe(addr, nil); err != nil {
+	// Only what must be quick is limited: uploads and downloads take what they need.
+	server := &http.Server{
+		Addr:              addr,
+		ReadHeaderTimeout: 10 * time.Second,
+		// Longer than reverse proxies keep theirs, so they never use one that's closing.
+		IdleTimeout: 5 * time.Minute,
+	}
+	if err := server.ListenAndServe(); err != nil {
 		log.Fatal("🚫 error starting server:", err)
 	}
+}
+
+// trustReady tells whether the web of trust is known. Until then, the chat and
+// inbox relays would refuse people they trust, so they take no connections.
+var trustReady atomic.Bool
+
+func followPublicRelays(ctx context.Context) {
+	// Without a web of trust, or with only the whitelist in it, nothing has to be fetched.
+	fetches := config.WotDepth != 0 && config.WotDepth != 1
+	for fetches && !ensureImportRelays() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(30 * time.Second):
+		}
+	}
+	wot.Initialize(ctx, wot.NewSimpleInMemory(
+		pool,
+		config.WhitelistedPubKeys.Set,
+		config.ImportSeedRelays,
+		config.WotDepth,
+		config.WotMinimumFollowers,
+		config.WotFetchTimeoutSeconds,
+	))
+	trustReady.Store(true)
+	go wot.PeriodicRefresh(ctx, config.WotRefreshInterval)
+	subscribeInboxAndChat(ctx)
 }
 
 func printHelp() {
@@ -154,6 +176,14 @@ func dynamicRelayHandler(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if r.Header.Get("Upgrade") == "websocket" {
+		if (name == "chat" || name == "inbox") && !trustReady.Load() {
+			w.Header().Set("Retry-After", "10")
+			http.Error(w, "still building the web of trust", http.StatusServiceUnavailable)
+			return
+		}
+		w = websocketWriter{w}
+	}
 	relay.ServeHTTP(w, r)
 }
 
@@ -173,7 +203,7 @@ func getLogLevelFromConfig() slog.Level {
 		return slog.LevelDebug
 	case "INFO":
 		return slog.LevelInfo
-	case "WARN":
+	case "WARN", "WARNING":
 		return slog.LevelWarn
 	case "ERROR":
 		return slog.LevelError

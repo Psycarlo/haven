@@ -118,7 +118,11 @@ func parseNpubs(data []byte) (map[string]struct{}, error) {
 		npub = strings.TrimSpace(npub)
 		prefix, value, err := nip19.Decode(npub)
 		if err != nil || prefix != "npub" {
-			return nil, fmt.Errorf("%q is not an npub", npub)
+			if !strings.HasPrefix(npub, "npub1") {
+				// It could be a secret key pasted by mistake, so it stays out of the logs.
+				npub = "an entry"
+			}
+			return nil, fmt.Errorf("%s is not an npub", npub)
 		}
 		keys[value.(string)] = struct{}{}
 	}

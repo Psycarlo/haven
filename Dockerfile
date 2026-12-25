@@ -2,7 +2,7 @@
 
 # Both database engines need cgo, so the relay is built with a C toolchain and
 # runs on the same libc.
-FROM golang:1.24-bookworm AS build
+FROM golang:1.26-bookworm AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download

@@ -104,6 +104,10 @@ based on their preferences and the size of their follow graph.
 * `WOT_REFRESH_INTERVAL`: How often the relay should refresh its Web of Trust data. Supports duration strings such as
   `24h` and `1h`. Default is `24h`.
 
+When the relay starts, Levels 2 and 3 have to be fetched first. Until then, the Inbox and Chat relays answer websocket
+connections with `503 Service Unavailable`, while the Outbox and Private relays already work. If none of the import relays
+can be reached, Haven keeps trying, and a later refresh keeps the Web of Trust it had.
+
 ---
 
 [README](../README.md)

@@ -3,7 +3,6 @@ package main
 import (
 	"archive/zip"
 	"bufio"
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,7 +10,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"slices"
 	"strings"
 	"time"
 
@@ -19,26 +17,19 @@ import (
 	"github.com/nbd-wtf/go-nostr"
 )
 
-func (z *zipWriter) close() {
-	if err := z.w.Close(); err != nil {
-		slog.Error("❌ error closing zip writer", "error", err)
-	}
-	if err := z.f.Close(); err != nil {
-		slog.Error("❌ error closing zip file", "error", err)
-	}
-}
-
-func exportToZip(ctx context.Context, zipFileName string) error {
+func exportToZip(ctx context.Context, zipFileName string) (err error) {
 	slog.Info("🛫 starting export", "file", zipFileName)
 	f, err := os.Create(zipFileName)
 	if err != nil {
 		return fmt.Errorf("error creating zip file: %w", err)
 	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("error closing zip file: %w", closeErr))
+		}
+	}()
 
 	zw := zip.NewWriter(f)
-	z := &zipWriter{f: f, w: zw}
-	defer z.close()
-
 	for name, db := range dbs {
 		fileName := name + ".jsonl"
 		slog.Info("📦 exporting db to fileName", "fileName", fileName)
@@ -58,12 +49,16 @@ func exportToZip(ctx context.Context, zipFileName string) error {
 			return fmt.Errorf("error exporting %s: %w", fileName, err)
 		}
 	}
+	// Writes the list of files, without which the zip can't be read.
+	if err := zw.Close(); err != nil {
+		return fmt.Errorf("error finishing zip file: %w", err)
+	}
 
 	slog.Info("✅ export complete", "file", zipFileName)
 	return nil
 }
 
-func exportToJSONL(ctx context.Context, relayName, jsonlFileName string) error {
+func exportToJSONL(ctx context.Context, relayName, jsonlFileName string) (err error) {
 	slog.Info("🛫 starting export", "relay", relayName, "file", jsonlFileName)
 	db, ok := dbs[relayName]
 	if !ok {
@@ -75,8 +70,8 @@ func exportToJSONL(ctx context.Context, relayName, jsonlFileName string) error {
 		return fmt.Errorf("error creating jsonl file: %w", err)
 	}
 	defer func() {
-		if err := f.Close(); err != nil {
-			slog.Error("❌ error closing jsonl file", "error", err)
+		if closeErr := f.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("error closing jsonl file: %w", closeErr))
 		}
 	}()
 
@@ -124,7 +119,7 @@ func importFromZip(ctx context.Context, zipFileName string) error {
 	return nil
 }
 
-func importEntry(ctx context.Context, db DBBackend, file *zip.File) error {
+func importEntry(ctx context.Context, db *relayStore, file *zip.File) error {
 	rc, err := file.Open()
 	if err != nil {
 		return fmt.Errorf("error opening zip entry %s: %w", file.Name, err)
@@ -166,12 +161,7 @@ func importFromJSONL(ctx context.Context, relayName, jsonlFileName string) error
 	return nil
 }
 
-type zipWriter struct {
-	f *os.File
-	w *zip.Writer
-}
-
-func importDB(ctx context.Context, db DBBackend, r io.Reader) error {
+func importDB(ctx context.Context, db *relayStore, r io.Reader) error {
 	scanner := bufio.NewScanner(r)
 	// Nostr events can be large, increase buffer size if necessary.
 	// Default is 64KB, which might be enough for most events, but let's be safe.
@@ -186,9 +176,14 @@ func importDB(ctx context.Context, db DBBackend, r io.Reader) error {
 			return err
 		}
 
-		if err := db.SaveEvent(ctx, &event); err != nil {
-			if errors.Is(err, eventstore.ErrDupEvent) {
-				slog.Debug("⏭️ skipping duplicate event", "id", event.ID)
+		save := db.SaveEvent
+		if nostr.IsReplaceableKind(event.Kind) || nostr.IsAddressableKind(event.Kind) {
+			// The database may already hold another version: only the newest is kept.
+			save = db.ReplaceEvent
+		}
+		if err := save(ctx, &event); err != nil {
+			if errors.Is(err, eventstore.ErrDupEvent) || errors.Is(err, errDeleted) {
+				slog.Debug("⏭️ skipping event that is already stored or was deleted", "id", event.ID)
 				continue
 			}
 			return err
@@ -204,76 +199,27 @@ func importDB(ctx context.Context, db DBBackend, r io.Reader) error {
 	return nil
 }
 
-func exportDB(ctx context.Context, db DBBackend, w io.Writer) error {
-	const limit = 1000
-	var lastTimestamp nostr.Timestamp
-	count := 0
-
-	var eventBuffer []*nostr.Event
-
-	flushBuffer := func() error {
-		for _, e := range eventBuffer {
-			if _, err := fmt.Fprintln(w, e); err != nil {
-				return err
-			}
-			count++
-		}
-		eventBuffer = eventBuffer[:0]
-		return nil
-	}
-
-	for {
-		filter := nostr.Filter{
-			Limit: limit,
-		}
-		if lastTimestamp != 0 {
-			filter.Until = &lastTimestamp
-		}
-
-		events, err := db.QueryEvents(ctx, filter)
-		if err != nil {
-			return err
-		}
-
-		initialCount := count
-		initialBufferSize := len(eventBuffer)
-
-		for event := range events {
-			if len(eventBuffer) > 0 && event.CreatedAt != eventBuffer[0].CreatedAt {
-				if err := flushBuffer(); err != nil {
-					return err
-				}
-			}
-
-			// Insert into eventBuffer maintaining ID order and skipping duplicates.
-			// This works around eventstore LMDB backend that don't guarantee NIP-01
-			// REQ order when paginating with a limit.
-			//
-			// This ensures that:
-			// 1. Identical JSONL exports are produced (checksum guarantee) regardless of the
-			//    underlying DB implementation.
-			// 2. Roundtrip consistency is maintained when importing back into a DB, even
-			//    if the original source had duplicates (e.g. due to bugs in older versions
-			//    of eventstore and khatru).
-			pos, found := slices.BinarySearchFunc(eventBuffer, event, func(a, b *nostr.Event) int {
-				return cmp.Compare(a.ID, b.ID)
-			})
-			if !found {
-				eventBuffer = slices.Insert(eventBuffer, pos, event)
-			} else {
-				slog.Debug("⏭️ skipping duplicated event", "id", event.ID)
-			}
-
-			lastTimestamp = event.CreatedAt
-		}
-
-		if count == initialCount && len(eventBuffer) == initialBufferSize {
-			break
-		}
-	}
-
-	if err := flushBuffer(); err != nil {
+// exportDB writes every event of a database as a line of JSON. Two databases
+// with the same events give the same bytes, whatever their engine, unless events
+// are saved in the meantime: those are added at the end.
+func exportDB(ctx context.Context, store *relayStore, w io.Writer) error {
+	expected, err := store.CountEvents(ctx, nostr.Filter{})
+	if err != nil {
 		return err
+	}
+
+	var count int64
+	write := func(event *nostr.Event) error {
+		count++
+		_, err := fmt.Fprintln(w, event)
+		return err
+	}
+	if err := store.eachEventWhileLive(ctx, write); err != nil {
+		return err
+	}
+	if count < expected {
+		slog.Warn("⚠️ exported fewer events than the database counts: some are stored twice, can't be read or were just deleted",
+			"exported", count, "counted", expected)
 	}
 
 	slog.Info("📤 exported events", "count", count)
