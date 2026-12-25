@@ -6,6 +6,9 @@
 >
 > - **Fixes:** live events and COUNT on `/private` and `/chat` only reach clients allowed to read them, and rate limits use the
 >   real client address, believing `X-Forwarded-For` only from `TRUSTED_PROXIES`.
+> - **Deletions are kept:** deleted events are refused when they're sent again, also by the import, and each replaceable event has
+>   one version.
+> - **Startup:** the outbox and private relays answer at once. `/chat` and `/inbox` take connections when the web of trust is built.
 > - `RELAYS`, to run only some of the four relays: `RELAYS=private` for a team relay.
 > - Rate limits per logged-in key on `/private` (`PRIVATE_RELAY_EVENT_KEY_LIMITER_*`), so people behind one address don't share one.
 > - Whitelist and blacklist changes apply without a restart (`LISTS_RELOAD_INTERVAL`).
