@@ -37,11 +37,8 @@ func TestBlastReachesRelaysBesideADeadOne(t *testing.T) {
 	disconnect()
 	secret, _ := newKey(t)
 	event := signedEvent(t, secret, nostr.KindTextNote, nostr.Now(), "note")
-	done := make(chan struct{})
-	go func() {
-		blast(ctx, event)
-		close(done)
-	}()
+	done := make(chan int64)
+	go func() { done <- blast(ctx, event) }()
 
 	select {
 	case id := <-received:
@@ -54,6 +51,8 @@ func TestBlastReachesRelaysBesideADeadOne(t *testing.T) {
 
 	_ = dead.Close()
 	closePool()
-	<-done
+	if reached := <-done; reached != 1 {
+		t.Errorf("counted %d relays that took the event", reached)
+	}
 	pool, config.BlastrRelays = previousPool, previousRelays
 }

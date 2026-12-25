@@ -13,8 +13,9 @@ import (
 
 // blast sends an event to all the blastr relays at once, so one that doesn't
 // answer keeps none of the others waiting.
-func blast(ctx context.Context, ev *nostr.Event) {
-	// The client that published the event may leave right after.
+func blast(ctx context.Context, ev *nostr.Event) (reached int64) {
+	// The client that published the event may leave before the relays answer, which
+	// would count as a timeout of each of them.
 	ctx = context.WithoutCancel(ctx)
 	var successCount atomic.Int64
 	var sending sync.WaitGroup
@@ -27,6 +28,7 @@ func blast(ctx context.Context, ev *nostr.Event) {
 	}
 	sending.Wait()
 	slog.Info("🔫 blasted event", "id", ev.ID, "relays", successCount.Load())
+	return successCount.Load()
 }
 
 func blastTo(ctx context.Context, url string, ev *nostr.Event) bool {

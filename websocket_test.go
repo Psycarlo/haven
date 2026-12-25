@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"errors"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
 	"time"
@@ -67,5 +70,23 @@ func TestSlowClientsGetEverything(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed < patience {
 		t.Fatalf("took %v, too fast to prove anything", elapsed)
+	}
+}
+
+type hijackable struct {
+	http.ResponseWriter
+	conn net.Conn
+}
+
+func (h hijackable) Hijack() (net.Conn, *bufio.ReadWriter, error) { return h.conn, nil, nil }
+
+func TestRelaysGetConnectionsThatDoNotStall(t *testing.T) {
+	conn, _ := stallingPair(t, time.Second)
+	got, _, err := websocketWriter{hijackable{httptest.NewRecorder(), conn.Conn}}.Hijack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got.(stallingConn); !ok {
+		t.Errorf("a websocket gets a %T", got)
 	}
 }
