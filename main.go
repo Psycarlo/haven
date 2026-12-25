@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/fiatjaf/khatru"
 	"github.com/nbd-wtf/go-nostr"
@@ -112,7 +113,14 @@ func main() {
 	addr := fmt.Sprintf("%s:%d", config.RelayBindAddress, config.RelayPort)
 
 	log.Printf("🔗 listening at %s", addr)
-	if err := http.ListenAndServe(addr, nil); err != nil {
+	// Only what must be quick is limited: uploads and downloads take what they need.
+	server := &http.Server{
+		Addr:              addr,
+		ReadHeaderTimeout: 10 * time.Second,
+		// Longer than reverse proxies keep theirs, so they never use one that's closing.
+		IdleTimeout: 5 * time.Minute,
+	}
+	if err := server.ListenAndServe(); err != nil {
 		log.Fatal("🚫 error starting server:", err)
 	}
 }
@@ -153,6 +161,9 @@ func dynamicRelayHandler(w http.ResponseWriter, r *http.Request) {
 	if !config.Relays[name] {
 		http.NotFound(w, r)
 		return
+	}
+	if r.Header.Get("Upgrade") == "websocket" {
+		w = websocketWriter{w}
 	}
 	relay.ServeHTTP(w, r)
 }
