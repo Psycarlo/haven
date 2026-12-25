@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"log"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -82,11 +83,20 @@ func newDBBackend(path string) DBBackend {
 	case "lmdb":
 		return newLMDBBackend(path)
 	case "badger":
-		return &badger.BadgerBackend{
-			Path: path,
-		}
+		return newBadgerBackend(path)
 	default:
 		return newLMDBBackend(path)
+	}
+}
+
+func newBadgerBackend(path string) *badger.BadgerBackend {
+	modifier, err := config.Badger.badgerOptionsModifier()
+	if err != nil {
+		log.Fatalf("invalid BadgerDB settings: %v", err)
+	}
+	return &badger.BadgerBackend{
+		Path:                  path,
+		BadgerOptionsModifier: modifier,
 	}
 }
 
