@@ -36,12 +36,7 @@ func TestInboxFollowsTheWhitelist(t *testing.T) {
 		filters <- filter
 		return false, ""
 	})
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		followTagged(ctx, url, make(chan nostr.RelayEvent))
-		close(done)
-	}()
+	followInTheBackground(t, url)
 	next := func() nostr.Filter {
 		select {
 		case filter := <-filters:
@@ -59,18 +54,50 @@ func TestInboxFollowsTheWhitelist(t *testing.T) {
 	if len(after.Tags["p"]) != len(before.Tags["p"])+1 {
 		t.Errorf("asked for %d pubkeys after adding one to %d", len(after.Tags["p"]), len(before.Tags["p"]))
 	}
-	if after.Since == nil || *after.Since > nostr.Now()-4*60 {
-		t.Error("events from between both subscriptions would be lost")
+	if after.Since == nil || *after.Since > nostr.Now()-2*24*60*60 {
+		t.Error("gift wraps, which have dates of up to two days ago, would be lost")
 	}
-	cancel()
-	<-done
 }
 
-func TestInboxNoticesClosedSubscriptions(t *testing.T) {
-	_, url := startImportRelay(t, func(nostr.Filter) (bool, string) { return true, "error: shutting down" })
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func followInTheBackground(t *testing.T, url string) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		followTagged(ctx, url, make(chan nostr.RelayEvent))
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+}
+
+func TestInboxAsksAgainAfterClosedSubscriptions(t *testing.T) {
+	previous := config.InboxPullIntervalSeconds
+	config.InboxPullIntervalSeconds = 0
+	t.Cleanup(func() { config.InboxPullIntervalSeconds = previous })
+	asked := make(chan struct{}, 10)
+	_, url := startImportRelay(t, func(nostr.Filter) (bool, string) {
+		asked <- struct{}{}
+		return true, "error: shutting down"
+	})
+	followInTheBackground(t, url)
+	for range 2 {
+		select {
+		case <-asked:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the relay wasn't asked again")
+		}
+	}
+}
+
+func TestInboxKnowsHowLongItWasConnected(t *testing.T) {
+	_, url := startImportRelay(t, func(nostr.Filter) (bool, string) { return false, "" })
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if _, closed := followTaggedOnce(ctx, url, nostr.Now(), make(chan nostr.RelayEvent)); !closed {
-		t.Error("a subscription the relay closed isn't tried again")
+	hourAgo := nostr.Now() - 60*60
+	if last, _ := followTaggedOnce(ctx, url, hourAgo, make(chan nostr.RelayEvent)); last < nostr.Now()-10 {
+		t.Errorf("last seen connected %d seconds ago", nostr.Now()-last)
 	}
 }

@@ -44,7 +44,7 @@ func followTagged(ctx context.Context, relay string, events chan<- nostr.RelayEv
 		if lastConnected, closed = followTaggedOnce(ctx, relay, lastConnected, events); !closed {
 			continue
 		}
-		wait := max(time.Duration(config.InboxPullIntervalSeconds)*time.Second, time.Minute)
+		wait := max(time.Duration(config.InboxPullIntervalSeconds)*time.Second, time.Second)
 		slog.Debug("ℹ️ a relay closed the inbox subscription", "relay", relay, "next try in", wait)
 		select {
 		case <-ctx.Done():
@@ -61,7 +61,9 @@ func followTaggedOnce(ctx context.Context, relay string, lastConnected nostr.Tim
 	check := time.NewTicker(max(config.ListsReloadInterval, time.Second))
 	defer check.Stop()
 
-	since := lastConnected - 5*60 // Events may take a while to reach the relay.
+	// Gift wraps have dates of up to two days ago (NIP-59), and events may take a while
+	// to reach the relay.
+	since := lastConnected - 2*24*60*60 - 5*60
 	pubkeys := config.WhitelistedPubKeys.Set()
 	stream := pool.SubscribeMany(ctx, []string{relay}, nostr.Filter{
 		Tags:  nostr.TagMap{"p": slices.Collect(maps.Keys(pubkeys))},
@@ -91,25 +93,32 @@ func followTaggedOnce(ctx context.Context, relay string, lastConnected nostr.Tim
 	}
 }
 
-func importTaggedEvent(ctx context.Context, ev nostr.RelayEvent) {
-	if config.BlacklistedPubKeys.Has(ev.PubKey) {
-		slog.Debug("🚫discarding imported note from blacklisted pubkey", "pubkey", ev.PubKey, "id", ev.ID)
-		return
+// storeForTagged decides whether an event from a public relay belongs in the inbox
+// or the chat relay.
+func storeForTagged(ctx context.Context, event *nostr.Event) (db eventstore.RelayWrapper, wanted bool) {
+	if config.BlacklistedPubKeys.Has(event.PubKey) {
+		slog.Debug("🚫 skipping tagged event from blacklisted pubkey", "pubkey", event.PubKey, "id", event.ID)
+		return db, false
 	}
-	if !wot.GetInstance().Has(ctx, ev.PubKey) && ev.Kind != nostr.KindGiftWrap {
-		return
+	if !wot.GetInstance().Has(ctx, event.PubKey) && event.Kind != nostr.KindGiftWrap {
+		return db, false
 	}
-	tagsWhitelisted := false
-	for tag := range ev.Tags.FindAll("p") {
-		tagsWhitelisted = tagsWhitelisted || config.WhitelistedPubKeys.Has(tag[1])
+	for tag := range event.Tags.FindAll("p") {
+		if !config.WhitelistedPubKeys.Has(tag[1]) {
+			continue
+		}
+		if event.Kind == nostr.KindGiftWrap {
+			return eventstore.RelayWrapper{Store: chatDB}, true
+		}
+		return eventstore.RelayWrapper{Store: inboxDB}, true
 	}
-	if !tagsWhitelisted {
-		return
-	}
+	return db, false
+}
 
-	db := eventstore.RelayWrapper{Store: inboxDB}
-	if ev.Kind == nostr.KindGiftWrap {
-		db = eventstore.RelayWrapper{Store: chatDB}
+func importTaggedEvent(ctx context.Context, ev nostr.RelayEvent) {
+	db, wanted := storeForTagged(ctx, ev.Event)
+	if !wanted {
+		return
 	}
 
 	slog.Debug("ℹ️ importing event", "kind", ev.Kind, "id", ev.ID, "relay", ev.Relay.URL)

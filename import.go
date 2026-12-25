@@ -163,8 +163,6 @@ func importTaggedNotes(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	wdbInbox := eventstore.RelayWrapper{Store: inboxDB}
-	wdbChat := eventstore.RelayWrapper{Store: chatDB}
 	filter := nostr.Filter{
 		Tags: nostr.TagMap{
 			"p": config.WhitelistedPubKeys.List(),
@@ -180,32 +178,18 @@ func importTaggedNotes(ctx context.Context) {
 				break // Stop the loop on timeout
 			}
 
-			if config.BlacklistedPubKeys.Has(ev.PubKey) {
-				slog.Debug("🚫 skipping tagged event from blacklisted pubkey", "pubkey", ev.PubKey, "id", ev.ID)
+			db, wanted := storeForTagged(ctx, ev.Event)
+			if !wanted {
 				continue
 			}
-
-			if !wot.GetInstance().Has(ctx, ev.PubKey) && ev.Kind != nostr.KindGiftWrap {
+			if err := db.Publish(ctx, *ev.Event); errors.Is(err, errDeleted) {
+				slog.Debug("🚫 skipping deleted event", "id", ev.ID)
+				continue
+			} else if err != nil {
+				log.Println("🚫 error importing tagged note", ev.ID, ":", err)
 				continue
 			}
-			for tag := range ev.Tags.FindAll("p") {
-				if len(tag) < 2 {
-					continue
-				}
-				if config.WhitelistedPubKeys.Has(tag[1]) {
-					dbToWrite := wdbInbox
-					if ev.Kind == nostr.KindGiftWrap {
-						dbToWrite = wdbChat
-					}
-					if err := dbToWrite.Publish(ctx, *ev.Event); errors.Is(err, errDeleted) {
-						slog.Debug("🚫 skipping deleted event", "id", ev.ID)
-						break
-					} else if err != nil {
-						log.Println("🚫 error importing tagged note", ev.ID, ":", err)
-					}
-					taggedImportedNotes++
-				}
-			}
+			taggedImportedNotes++
 		}
 		close(done)
 	}()
