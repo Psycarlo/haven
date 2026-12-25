@@ -112,8 +112,8 @@ func TestRefreshWithoutRelaysKeepsTheWeb(t *testing.T) {
 		if !model.Has(context.Background(), trusted) {
 			t.Fatalf("depth %d: someone who should be trusted isn't", depth)
 		}
-		relay.CloseClientConnections()
-		relay.Close()
+		// Closing the relay would leave the websocket open.
+		model.SeedRelays = []string{"ws://127.0.0.1:1"}
 		model.Refresh(context.Background())
 		if !model.Has(context.Background(), trusted) {
 			t.Errorf("depth %d: a refresh without any relay ended someone's trust", depth)

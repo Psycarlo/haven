@@ -247,9 +247,10 @@ func latestEvents(ctx context.Context, events <-chan nostr.RelayEvent, counter *
 	}
 }
 
-// replace puts a new set in place. When part of it couldn't be fetched, everyone
-// trusted until now stays: relays that are down must not lock people out until
-// the next refresh.
+// replace puts a new set in place. When no relay could be reached, everyone trusted
+// until now stays, instead of being locked out until the next refresh. What some of
+// the relays answer is enough: otherwise one that is gone for good would keep
+// people trusted forever.
 func (wt *SimpleInMemory) replace(pubkeys map[string]bool, complete bool) {
 	if previous := wt.pubkeys.Load(); previous != nil && !complete {
 		slog.Warn("⚠️ couldn't fetch the follow lists, keeping the pubkeys trusted so far")

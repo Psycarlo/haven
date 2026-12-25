@@ -117,7 +117,9 @@ func main() {
 var trustReady atomic.Bool
 
 func followPublicRelays(ctx context.Context) {
-	for !ensureImportRelays() {
+	// Without a web of trust, or with only the whitelist in it, nothing has to be fetched.
+	fetches := config.WotDepth != 0 && config.WotDepth != 1
+	for fetches && !ensureImportRelays() {
 		select {
 		case <-ctx.Done():
 			return
