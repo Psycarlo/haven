@@ -84,4 +84,33 @@ func TestRelays(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("deletions don't tell strangers what is private", func(t *testing.T) {
+		note := signedEvent(t, ownerSecret, 30078, nostr.Now(), "settings", nostr.Tag{"d", "app"})
+		member := connect(t, ws+"/private", ownerSecret)
+		if got := answer(t, member, note); got != "ok" {
+			t.Fatal(got)
+		}
+		strangerSecret, _ := newKey(t)
+		stranger := connect(t, ws+"/private", "")
+		deleting := func(secret, d string) *nostr.Event {
+			return signedEvent(t, secret, nostr.KindDeletion, nostr.Now(), "", nostr.Tag{"a", "30078:" + owner + ":" + d})
+		}
+		stored, missing := answer(t, stranger, deleting(strangerSecret, "app")), answer(t, stranger, deleting(strangerSecret, "other"))
+		if stored != missing || !strings.HasPrefix(stored, "auth-required:") {
+			t.Errorf("a stranger's deletion answered %q for a stored event and %q for a missing one", stored, missing)
+		}
+		if !isStored(t, privateDB, note) {
+			t.Fatal("a stranger deleted a private event")
+		}
+
+		friendSecret, friend := newKey(t)
+		whitelist(t, friend)
+		if got := answer(t, connect(t, ws+"/private", friendSecret), deleting(friendSecret, "app")); got != "blocked: you are not the author of this event" {
+			t.Errorf("another member's deletion answered %q", got)
+		}
+		if got := answer(t, member, deleting(ownerSecret, "app")); got != "ok" || isStored(t, privateDB, note) {
+			t.Errorf("the author's deletion answered %q", got)
+		}
+	})
 }

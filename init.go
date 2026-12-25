@@ -175,6 +175,7 @@ func initRelays(ctx context.Context) {
 	privateRelay.OnConnect = append(privateRelay.OnConnect, khatru.RequestAuth)
 
 	privateDB.attach(privateRelay)
+	privateDeletions(privateRelay, privateDB)
 
 	mux := privateRelay.Router()
 
