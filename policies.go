@@ -27,6 +27,17 @@ func MustBeInWotToQuery(ctx context.Context, _ nostr.Filter) (bool, string) {
 	return false, ""
 }
 
+// TagsMustBeSafe refuses events with a "d" tag without a value: khatru reads the
+// value before storing the event, and the whole relay crashes when there is none.
+func TagsMustBeSafe(_ context.Context, event *nostr.Event) (bool, string) {
+	for _, tag := range event.Tags {
+		if len(tag) == 1 && tag[0] == "d" {
+			return true, "invalid: the \"d\" tag needs a value"
+		}
+	}
+	return false, ""
+}
+
 func MustBeWhitelistedToPost(ctx context.Context, event *nostr.Event) (bool, string) {
 	// Event from a whitelisted pubkey can always be posted, even if the user is not authenticated
 	if config.WhitelistedPubKeys.Has(event.PubKey) {

@@ -151,6 +151,7 @@ func initRelays(ctx context.Context) {
 	privateAccess(privateRelay)
 
 	privateRelay.RejectEvent = append(privateRelay.RejectEvent,
+		TagsMustBeSafe,
 		policies.RejectEventsWithBase64Media,
 		eventKeyOrIPRateLimiter(
 			privateRelayLimits.EventKeyLimiterTokensPerInterval,
@@ -213,6 +214,7 @@ func initRelays(ctx context.Context) {
 	chatAccess(chatRelay)
 
 	chatRelay.RejectEvent = append(chatRelay.RejectEvent,
+		TagsMustBeSafe,
 		policies.RejectEventsWithBase64Media,
 		eventIPRateLimiter(
 			chatRelayLimits.EventIPLimiterTokensPerInterval,
@@ -273,6 +275,7 @@ func initRelays(ctx context.Context) {
 	}
 
 	outboxRelay.RejectEvent = append(outboxRelay.RejectEvent,
+		TagsMustBeSafe,
 		policies.RejectEventsWithBase64Media,
 		eventIPRateLimiter(
 			outboxRelayLimits.EventIPLimiterTokensPerInterval,
@@ -364,6 +367,7 @@ func initRelays(ctx context.Context) {
 	}
 
 	inboxRelay.RejectEvent = append(inboxRelay.RejectEvent,
+		TagsMustBeSafe,
 		policies.RejectEventsWithBase64Media,
 		eventIPRateLimiter(
 			inboxRelayLimits.EventIPLimiterTokensPerInterval,
