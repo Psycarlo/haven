@@ -3,6 +3,7 @@ package cloud
 import (
 	"context"
 	"io"
+	"time"
 )
 
 // Uploader is an interface for uploading objects to a cloud provider.
@@ -19,4 +20,6 @@ type Downloader interface {
 type Provider interface {
 	Uploader
 	Downloader
+	// LastModified returns when an object was last uploaded, or the zero time when it doesn't exist.
+	LastModified(ctx context.Context, bucketName string, objectName string) (time.Time, error)
 }

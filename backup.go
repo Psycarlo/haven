@@ -184,16 +184,23 @@ func startPeriodicCloudBackups(ctx context.Context) {
 		return
 	}
 
-	ticker := time.NewTicker(time.Duration(config.BackupIntervalHours) * time.Hour)
-	defer ticker.Stop()
+	interval := time.Duration(config.BackupIntervalHours) * time.Hour
+	if interval <= 0 {
+		log.Printf("⚠️ Cloud backup disabled: BACKUP_INTERVAL_HOURS is %d", config.BackupIntervalHours)
+		return
+	}
 
 	zipFileName := "haven_backup.zip"
+	timer := time.NewTimer(untilFirstBackup(ctx, cloudProvider, zipFileName, interval))
+	defer timer.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
 
-		case <-ticker.C:
+		case <-timer.C:
+			timer.Reset(interval)
 			log.Println("⏰ starting periodic backup...")
 			if err := exportToZip(ctx, zipFileName); err != nil {
 				log.Println("🚫 error exporting to zip:", err)
@@ -210,6 +217,20 @@ func startPeriodicCloudBackups(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// untilFirstBackup is how long to wait for the first backup after starting. It
+// counts from the last one, so a relay that restarts often is still backed up.
+func untilFirstBackup(ctx context.Context, cloudProvider cloud.Provider, fileName string, interval time.Duration) time.Duration {
+	// Leaves the relay some time to start.
+	const soon = 5 * time.Minute
+
+	last, err := cloudProvider.LastModified(ctx, config.S3Config.BucketName, fileName)
+	if err != nil {
+		log.Printf("⚠️ can't tell when the last backup was, the next one is in %v: %v", interval, err)
+		return interval
+	}
+	return min(max(time.Until(last.Add(interval)), soon), interval)
 }
 
 func getCloudProvider() (cloud.Provider, error) {

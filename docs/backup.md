@@ -133,6 +133,9 @@ the database.
 BACKUP_INTERVAL_HOURS=24
 ```
 
+The interval counts from the last backup in the bucket, so restarting the relay doesn't put the next one off. When a 
+backup is due already, it starts five minutes after the relay does.
+
 Finally, you need to specifiy `s3` as the backup provider:
 
 ```Dotenv
