@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"time"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
@@ -54,16 +53,4 @@ func (s *GenericS3Provider) Download(ctx context.Context, bucketName string, obj
 	}
 
 	return reader, nil
-}
-
-func (s *GenericS3Provider) LastModified(ctx context.Context, bucketName string, objectName string) (time.Time, error) {
-	info, err := s.client.StatObject(ctx, bucketName, objectName, minio.StatObjectOptions{})
-	if minio.ToErrorResponse(err).Code == minio.NoSuchKey {
-		return time.Time{}, nil
-	}
-	if err != nil {
-		return time.Time{}, fmt.Errorf("failed to look up object in s3: %w", err)
-	}
-
-	return info.LastModified, nil
 }

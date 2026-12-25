@@ -1,43 +1,33 @@
 package main
 
 import (
-	"context"
-	"errors"
+	"os"
 	"testing"
 	"time"
-
-	"github.com/barrydeen/haven/internal/cloud"
 )
 
-type fakeCloud struct {
-	cloud.Provider
-	last time.Time
-	err  error
-}
-
-func (f fakeCloud) LastModified(context.Context, string, string) (time.Time, error) {
-	return f.last, f.err
-}
-
 func TestFirstBackupCountsFromTheLastOne(t *testing.T) {
-	previous := config.S3Config
-	config.S3Config = &S3Config{}
-	t.Cleanup(func() { config.S3Config = previous })
-
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir("db", 0o755); err != nil {
+		t.Fatal(err)
+	}
 	const day = 24 * time.Hour
-	for name, test := range map[string]struct {
-		cloud fakeCloud
-		want  time.Duration
-	}{
-		"no backup yet":   {fakeCloud{}, 5 * time.Minute},
-		"overdue":         {fakeCloud{last: time.Now().Add(-3 * day)}, 5 * time.Minute},
-		"6 hours ago":     {fakeCloud{last: time.Now().Add(-6 * time.Hour)}, 18 * time.Hour},
-		"in the future":   {fakeCloud{last: time.Now().Add(3 * day)}, day},
-		"can't be looked": {fakeCloud{err: errors.New("forbidden")}, day},
+	// A new server must not replace the backup it's going to be restored from.
+	if got := untilFirstBackup(day); got != day {
+		t.Errorf("without a last backup, the first one is in %v", got)
+	}
+	if err := os.WriteFile(lastBackupFile, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for age, want := range map[time.Duration]time.Duration{
+		3 * day: 5 * time.Minute, 6 * time.Hour: 18 * time.Hour, -3 * day: day,
 	} {
-		got := untilFirstBackup(context.Background(), test.cloud, "haven_backup.zip", day)
-		if (got - test.want).Abs() > time.Minute {
-			t.Errorf("%s: the first backup is in %v, want %v", name, got, test.want)
+		last := time.Now().Add(-age)
+		if err := os.Chtimes(lastBackupFile, last, last); err != nil {
+			t.Fatal(err)
+		}
+		if got := untilFirstBackup(day); (got - want).Abs() > time.Minute {
+			t.Errorf("%v after the last backup, the next one is in %v, want %v", age, got, want)
 		}
 	}
 }

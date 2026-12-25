@@ -133,8 +133,12 @@ the database.
 BACKUP_INTERVAL_HOURS=24
 ```
 
-The interval counts from the last backup in the bucket, so restarting the relay doesn't put the next one off. When a 
-backup is due already, it starts five minutes after the relay does.
+The interval counts from the last periodic backup, so restarting the relay doesn't put the next one off. When a backup is
+due already, it starts five minutes after the relay does.
+
+> [!IMPORTANT]
+> Each backup replaces the one in the bucket. On a new server, restore your data before the first interval ends, and
+> consider turning on versioning for the bucket.
 
 Finally, you need to specifiy `s3` as the backup provider:
 

@@ -191,7 +191,7 @@ func startPeriodicCloudBackups(ctx context.Context) {
 	}
 
 	zipFileName := "haven_backup.zip"
-	timer := time.NewTimer(untilFirstBackup(ctx, cloudProvider, zipFileName, interval))
+	timer := time.NewTimer(untilFirstBackup(interval))
 	defer timer.Stop()
 
 	for {
@@ -210,6 +210,9 @@ func startPeriodicCloudBackups(ctx context.Context) {
 				log.Println("🚫 error uploading to cloud:", err)
 				continue
 			}
+			if err := os.WriteFile(lastBackupFile, []byte(time.Now().Format(time.RFC3339)+"\n"), 0o644); err != nil {
+				log.Println("🚫 error noting when the last backup was:", err)
+			}
 			// delete the file
 			err = os.Remove(zipFileName)
 			if err != nil {
@@ -219,18 +222,22 @@ func startPeriodicCloudBackups(ctx context.Context) {
 	}
 }
 
+// lastBackupFile is changed after each periodic backup. It lives with the databases,
+// not in the bucket: a new server that has yet to be restored must not take its
+// turn, and replace the only good backup with an empty one.
+const lastBackupFile = "db/last_backup"
+
 // untilFirstBackup is how long to wait for the first backup after starting. It
 // counts from the last one, so a relay that restarts often is still backed up.
-func untilFirstBackup(ctx context.Context, cloudProvider cloud.Provider, fileName string, interval time.Duration) time.Duration {
+func untilFirstBackup(interval time.Duration) time.Duration {
 	// Leaves the relay some time to start.
 	const soon = 5 * time.Minute
 
-	last, err := cloudProvider.LastModified(ctx, config.S3Config.BucketName, fileName)
+	info, err := os.Stat(lastBackupFile)
 	if err != nil {
-		log.Printf("⚠️ can't tell when the last backup was, the next one is in %v: %v", interval, err)
 		return interval
 	}
-	return min(max(time.Until(last.Add(interval)), soon), interval)
+	return min(max(time.Until(info.ModTime().Add(interval)), soon), interval)
 }
 
 func getCloudProvider() (cloud.Provider, error) {
