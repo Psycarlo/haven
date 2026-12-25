@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -108,6 +109,8 @@ func testBlossom(t *testing.T, url, ownerSecret, owner string) {
 	})
 
 	t.Run("strangers can't make the relay do work", func(t *testing.T) {
+		// khatru reads JSON that encoding/json refuses, like a tab in a string.
+		lax := func(token []byte) []byte { return bytes.Replace(token, []byte(`\t`), []byte("\t"), 1) }
 		fetched := make(chan struct{}, 1)
 		target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { fetched <- struct{}{} }))
 		defer target.Close()
@@ -120,6 +123,15 @@ func testBlossom(t *testing.T, url, ownerSecret, owner string) {
 			if code, _ := send(t, "PUT", url+"/upload", "x", encoding.EncodeToString(token)); code != http.StatusForbidden {
 				t.Errorf("%s: a stranger's upload answered %d", name, code)
 			}
+		}
+		withTab := nostr.Event{Kind: 24242, CreatedAt: nostr.Now(), Content: "a\tb", Tags: nostr.Tags{
+			{"t", "upload"}, {"expiration", fmt.Sprint(nostr.Now() + 60)},
+		}}
+		if err := withTab.Sign(strangerSecret); err != nil {
+			t.Fatal(err)
+		}
+		if code, _ := send(t, "PUT", url+"/mirror", `{"url":"`+target.URL+`"}`, standard(lax([]byte(withTab.String())))); code != http.StatusForbidden {
+			t.Errorf("a token with a tab answered %d", code)
 		}
 		if len(fetched) > 0 {
 			t.Error("the relay downloaded a file for a stranger")

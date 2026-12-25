@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -118,23 +117,26 @@ func (s blobIndex) QueryEvents(ctx context.Context, filter nostr.Filter) (chan *
 	return events, nil
 }
 
+const notWhitelistedToUpload = "only media signed by whitelisted pubkeys are allowed"
+
 // guardBlossom stands before khatru's Blossom server, which makes room for the
 // size an upload announces, or downloads the address to mirror, before it asks
-// whether the user may upload.
+// whether the user may upload. It also panics when a deletion has no token.
 func guardBlossom(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token, hasToken := strings.CutPrefix(r.Header.Get("Authorization"), "Nostr ")
-		event, readable := decodeBase64(token)
+		decoded, readable := decodeBase64(token)
 		if hasToken && readable {
-			r.Header.Set("Authorization", "Nostr "+base64.StdEncoding.EncodeToString(event))
+			r.Header.Set("Authorization", "Nostr "+base64.StdEncoding.EncodeToString(decoded))
 		}
 
 		switch {
 		case r.Method == http.MethodPut && (r.URL.Path == "/upload" || r.URL.Path == "/mirror"):
-			// khatru answers when there's no valid token, and checks its signature first.
+			// khatru refuses a missing token, and checks the signature before anything else.
+			// This reads the event exactly as it does: json.Unmarshal is stricter.
 			var auth nostr.Event
-			if readable && json.Unmarshal(event, &auth) == nil && !config.WhitelistedPubKeys.Has(auth.PubKey) {
-				refuseBlossom(w, "only media signed by whitelisted pubkeys are allowed", http.StatusForbidden)
+			if hasToken && (auth.UnmarshalJSON(decoded) != nil || !config.WhitelistedPubKeys.Has(auth.PubKey)) {
+				refuseBlossom(w, notWhitelistedToUpload, http.StatusForbidden)
 				return
 			}
 		case r.Method == http.MethodDelete && !hasToken:
