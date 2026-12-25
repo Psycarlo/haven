@@ -44,6 +44,7 @@ func startRelays(t *testing.T) string {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	wot.Initialize(ctx, wot.NewSimpleInMemory(nil, config.WhitelistedPubKeys.Set, nil, 1, 0, 1))
+	trustReady.Store(true)
 	initRelays(ctx)
 	t.Cleanup(func() {
 		for _, db := range dbs {

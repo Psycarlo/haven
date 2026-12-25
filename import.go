@@ -8,6 +8,8 @@ import (
 	"log"
 	"log/slog"
 	"os"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fiatjaf/eventstore"
@@ -18,26 +20,33 @@ import (
 
 const layout = "2006-01-02"
 
-func ensureImportRelays() {
-	nErrors := 0
+// ensureImportRelays connects to the import relays, and tells whether any could be reached.
+func ensureImportRelays() bool {
+	var failed atomic.Int64
+	var connecting sync.WaitGroup
 	log.Println("🧪 Testing import relays")
 	for _, relay := range config.ImportSeedRelays {
-		if _, err := pool.EnsureRelay(relay); err != nil {
-			nErrors++
-			slog.Error("🚫 Error connecting to relay", "relay", relay, "error", err)
-		} else {
-			slog.Debug("✅ Connected to relay", "relay", relay)
-		}
+		connecting.Go(func() {
+			if _, err := pool.EnsureRelay(relay); err != nil {
+				failed.Add(1)
+				slog.Error("🚫 Error connecting to relay", "relay", relay, "error", err)
+			} else {
+				slog.Debug("✅ Connected to relay", "relay", relay)
+			}
+		})
 	}
-	if nErrors == 0 {
+	connecting.Wait()
+	switch int(failed.Load()) {
+	case 0:
 		slog.Info("✅ All relays connected successfully")
-	} else if nErrors == len(config.ImportSeedRelays) {
+	case len(config.ImportSeedRelays):
 		slog.Error("🚫 Unable to connect to any import relays, check your connectivity and relays_import.json file")
-		os.Exit(1)
-	} else {
+		return false
+	default:
 		slog.Warn("⚠️ Some relays failed to connect, proceeding, but this may cause issues")
 		slog.Info("ℹ️ If you always see this message during startup, consider removing the relays that are not working from your relays_import.json file")
 	}
+	return true
 }
 
 func runImport(ctx context.Context) {
