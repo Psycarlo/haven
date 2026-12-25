@@ -43,6 +43,10 @@ func (wt *SimpleInMemory) Has(_ context.Context, pubKey string) bool {
 	if wt.WotDepth == 0 {
 		return true
 	}
+	// They may have been added to the list after the last refresh.
+	if _, ok := wt.WhitelistedPubKeys()[pubKey]; ok {
+		return true
+	}
 	m := wt.pubkeys.Load()
 	if m == nil {
 		return false
@@ -103,8 +107,9 @@ func (wt *SimpleInMemory) Refresh(ctx context.Context) {
 
 	slog.Info("🛜 fetching Nostr events to build WoT")
 
-	events := wt.Pool.FetchMany(timeoutCtx, wt.SeedRelays, filter)
-	for ev := range latestEventByKindAndPubkey(timeoutCtx, events, &eventsAnalysed) {
+	followLists := latestEvents(timeoutCtx, wt.Pool.FetchMany(timeoutCtx, wt.SeedRelays, filter), &eventsAnalysed)
+	complete := len(followLists) > 0
+	for _, ev := range followLists {
 		for contact := range ev.Tags.FindAll("p") {
 			if len(contact) > 1 {
 				followers, _ := pubkeyFollowers.LoadOrStore(contact[1], &atomic.Int64{})
@@ -118,7 +123,7 @@ func (wt *SimpleInMemory) Refresh(ctx context.Context) {
 	if wt.WotDepth == 2 {
 		slog.Info("🕸️ analysed Nostr events", "count", eventsAnalysed.Load())
 		slog.Info("📈 direct followers in import relays", "🫂pubkeys", len(newWot), "🔗relays", len(wt.SeedRelays))
-		wt.pubkeys.Store(&newWot)
+		wt.replace(newWot, complete)
 		return
 	}
 
@@ -126,38 +131,30 @@ func (wt *SimpleInMemory) Refresh(ctx context.Context) {
 
 	processBatch := func(pubkeys []string) {
 		timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
-		done := make(chan struct{})
+		defer cancel()
 
 		filter := nostr.Filter{
 			Authors: pubkeys,
 			Kinds:   []int{nostr.KindFollowList, nostr.KindRelayListMetadata},
 		}
 
-		go func() {
-			defer cancel()
-
-			events := wt.Pool.FetchMany(timeoutCtx, wt.SeedRelays, filter)
-			for ev := range latestEventByKindAndPubkey(timeoutCtx, events, &eventsAnalysed) {
-				for contact := range ev.Tags.FindAll("p") {
-					if len(contact) > 1 {
-						followers, _ := pubkeyFollowers.LoadOrStore(contact[1], &atomic.Int64{})
-						followers.Add(1)
-					}
-				}
-
-				for relay := range ev.Tags.FindAll("r") {
-					relaysDiscovered.Store(relay[1], true)
+		events := latestEvents(timeoutCtx, wt.Pool.FetchMany(timeoutCtx, wt.SeedRelays, filter), &eventsAnalysed)
+		if len(events) == 0 && !wt.reachesAnyRelay() {
+			complete = false
+		}
+		for _, ev := range events {
+			for contact := range ev.Tags.FindAll("p") {
+				if len(contact) > 1 {
+					followers, _ := pubkeyFollowers.LoadOrStore(contact[1], &atomic.Int64{})
+					followers.Add(1)
 				}
 			}
-			close(done)
-		}()
 
-		select {
-		case <-done:
-			slog.Info("🕸️ analysing Nostr events", "count", eventsAnalysed.Load())
-		case <-timeoutCtx.Done():
-			slog.Error("🚫 timeout while fetching events, moving to the next batch")
+			for relay := range ev.Tags.FindAll("r") {
+				relaysDiscovered.Store(relay[1], true)
+			}
 		}
+		slog.Info("🕸️ analysing Nostr events", "count", eventsAnalysed.Load())
 	}
 
 	// Split analysis into batches of 100 pubkeys
@@ -224,33 +221,46 @@ func (wt *SimpleInMemory) Refresh(ctx context.Context) {
 
 	slog.Info("🫥 pruned pubkeys without minimum common followers", "🚧minimum", minimumFollowers, "🫂kept", len(newWot), "🗑️eliminated", pubkeyFollowers.Size()-len(newWot))
 
-	wt.pubkeys.Store(&newWot)
+	wt.replace(newWot, complete)
 }
 
-func latestEventByKindAndPubkey(ctx context.Context, events <-chan nostr.RelayEvent, counter *atomic.Int64) <-chan nostr.RelayEvent {
-	ch := make(chan nostr.RelayEvent)
-	go func() {
-		defer close(ch)
-		latestEvents := make(map[string]nostr.RelayEvent)
-		for ev := range events {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-				counter.Add(1)
-				key := fmt.Sprintf("%d:%s", ev.Kind, ev.PubKey)
-				if old, ok := latestEvents[key]; !ok || ev.CreatedAt > old.CreatedAt {
-					latestEvents[key] = ev
-				}
+// latestEvents returns the newest event of each kind and pubkey. When the context
+// ends first, it returns those that arrived: one relay that never finishes must
+// not make the answers of all the others useless.
+func latestEvents(ctx context.Context, events <-chan nostr.RelayEvent, counter *atomic.Int64) []nostr.RelayEvent {
+	latest := make(map[string]nostr.RelayEvent)
+	for {
+		select {
+		case <-ctx.Done():
+			slog.Warn("⚠️ timeout while fetching events, using those that arrived", "count", len(latest))
+			return slices.Collect(maps.Values(latest))
+		case ev, more := <-events:
+			if !more {
+				return slices.Collect(maps.Values(latest))
+			}
+			counter.Add(1)
+			key := fmt.Sprintf("%d:%s", ev.Kind, ev.PubKey)
+			if old, ok := latest[key]; !ok || ev.CreatedAt > old.CreatedAt {
+				latest[key] = ev
 			}
 		}
-		for _, ev := range latestEvents {
-			select {
-			case <-ctx.Done():
-				return
-			case ch <- ev:
-			}
-		}
-	}()
-	return ch
+	}
+}
+
+// replace puts a new set in place. When part of it couldn't be fetched, everyone
+// trusted until now stays: relays that are down must not lock people out until
+// the next refresh.
+func (wt *SimpleInMemory) replace(pubkeys map[string]bool, complete bool) {
+	if previous := wt.pubkeys.Load(); previous != nil && !complete {
+		slog.Warn("⚠️ couldn't fetch the follow lists, keeping the pubkeys trusted so far")
+		maps.Copy(pubkeys, *previous)
+	}
+	wt.pubkeys.Store(&pubkeys)
+}
+
+func (wt *SimpleInMemory) reachesAnyRelay() bool {
+	return slices.ContainsFunc(wt.SeedRelays, func(url string) bool {
+		_, err := wt.Pool.EnsureRelay(url)
+		return err == nil
+	})
 }
