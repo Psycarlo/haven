@@ -39,27 +39,27 @@ func getWSScheme(url string) string {
 
 var (
 	privateRelay = khatru.NewRelay()
-	privateDB    = newDBBackend("db/private")
+	privateDB    = newRelayStore("db/private")
 )
 
 var (
 	chatRelay = khatru.NewRelay()
-	chatDB    = newDBBackend("db/chat")
+	chatDB    = newRelayStore("db/chat")
 )
 
 var (
 	outboxRelay = khatru.NewRelay()
-	outboxDB    = newDBBackend("db/outbox")
+	outboxDB    = newRelayStore("db/outbox")
 )
 
 var (
 	inboxRelay = khatru.NewRelay()
-	inboxDB    = newDBBackend("db/inbox")
+	inboxDB    = newRelayStore("db/inbox")
 )
 
-var blossomDB = newDBBackend("db/blossom")
+var blossomDB = newRelayStore("db/blossom")
 
-var dbs = map[string]DBBackend{
+var dbs = map[string]*relayStore{
 	"blossom": blossomDB,
 	"chat":    chatDB,
 	"inbox":   inboxDB,
@@ -173,11 +173,7 @@ func initRelays(ctx context.Context) {
 
 	privateRelay.OnConnect = append(privateRelay.OnConnect, khatru.RequestAuth)
 
-	privateRelay.StoreEvent = append(privateRelay.StoreEvent, privateDB.SaveEvent)
-	privateRelay.QueryEvents = append(privateRelay.QueryEvents, privateDB.QueryEvents)
-	privateRelay.DeleteEvent = append(privateRelay.DeleteEvent, privateDB.DeleteEvent)
-	privateRelay.CountEvents = append(privateRelay.CountEvents, privateDB.CountEvents)
-	privateRelay.ReplaceEvent = append(privateRelay.ReplaceEvent, privateDB.ReplaceEvent)
+	privateDB.attach(privateRelay)
 
 	mux := privateRelay.Router()
 
@@ -238,11 +234,7 @@ func initRelays(ctx context.Context) {
 
 	chatRelay.OnConnect = append(chatRelay.OnConnect, khatru.RequestAuth)
 
-	chatRelay.StoreEvent = append(chatRelay.StoreEvent, chatDB.SaveEvent)
-	chatRelay.QueryEvents = append(chatRelay.QueryEvents, chatDB.QueryEvents)
-	chatRelay.DeleteEvent = append(chatRelay.DeleteEvent, chatDB.DeleteEvent)
-	chatRelay.CountEvents = append(chatRelay.CountEvents, chatDB.CountEvents)
-	chatRelay.ReplaceEvent = append(chatRelay.ReplaceEvent, chatDB.ReplaceEvent)
+	chatDB.attach(chatRelay)
 
 	mux = chatRelay.Router()
 
@@ -298,14 +290,11 @@ func initRelays(ctx context.Context) {
 		),
 	)
 
-	outboxRelay.StoreEvent = append(outboxRelay.StoreEvent, outboxDB.SaveEvent, func(ctx context.Context, event *nostr.Event) error {
+	outboxDB.attach(outboxRelay)
+	outboxRelay.StoreEvent = append(outboxRelay.StoreEvent, func(ctx context.Context, event *nostr.Event) error {
 		go blast(ctx, event)
 		return nil
 	})
-	outboxRelay.QueryEvents = append(outboxRelay.QueryEvents, outboxDB.QueryEvents)
-	outboxRelay.DeleteEvent = append(outboxRelay.DeleteEvent, outboxDB.DeleteEvent)
-	outboxRelay.CountEvents = append(outboxRelay.CountEvents, outboxDB.CountEvents)
-	outboxRelay.ReplaceEvent = append(outboxRelay.ReplaceEvent, outboxDB.ReplaceEvent)
 
 	mux = outboxRelay.Router()
 
@@ -395,11 +384,7 @@ func initRelays(ctx context.Context) {
 		),
 	)
 
-	inboxRelay.StoreEvent = append(inboxRelay.StoreEvent, inboxDB.SaveEvent)
-	inboxRelay.QueryEvents = append(inboxRelay.QueryEvents, inboxDB.QueryEvents)
-	inboxRelay.DeleteEvent = append(inboxRelay.DeleteEvent, inboxDB.DeleteEvent)
-	inboxRelay.CountEvents = append(inboxRelay.CountEvents, inboxDB.CountEvents)
-	inboxRelay.ReplaceEvent = append(inboxRelay.ReplaceEvent, inboxDB.ReplaceEvent)
+	inboxDB.attach(inboxRelay)
 
 	mux = inboxRelay.Router()
 

@@ -186,9 +186,14 @@ func importDB(ctx context.Context, db DBBackend, r io.Reader) error {
 			return err
 		}
 
-		if err := db.SaveEvent(ctx, &event); err != nil {
-			if errors.Is(err, eventstore.ErrDupEvent) {
-				slog.Debug("⏭️ skipping duplicate event", "id", event.ID)
+		save := db.SaveEvent
+		if nostr.IsReplaceableKind(event.Kind) || nostr.IsAddressableKind(event.Kind) {
+			// The database may already hold another version: only the newest is kept.
+			save = db.ReplaceEvent
+		}
+		if err := save(ctx, &event); err != nil {
+			if errors.Is(err, eventstore.ErrDupEvent) || errors.Is(err, errDeleted) {
+				slog.Debug("⏭️ skipping event that is already stored or was deleted", "id", event.ID)
 				continue
 			}
 			return err

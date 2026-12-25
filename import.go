@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -106,7 +107,10 @@ func importOwnerNotes(ctx context.Context) {
 					slog.Debug("🚫 skipping event from blacklisted pubkey", "pubkey", ev.PubKey, "id", ev.ID)
 					continue
 				}
-				if err := wdb.Publish(ctx, *ev.Event); err != nil {
+				if err := wdb.Publish(ctx, *ev.Event); errors.Is(err, errDeleted) {
+					slog.Debug("🚫 skipping deleted event", "id", ev.ID)
+					continue
+				} else if err != nil {
 					log.Println("🚫  error importing note", ev.ID, ":", err)
 					nFailedImportNotes++
 				}
@@ -184,7 +188,10 @@ func importTaggedNotes(ctx context.Context) {
 					if ev.Kind == nostr.KindGiftWrap {
 						dbToWrite = wdbChat
 					}
-					if err := dbToWrite.Publish(ctx, *ev.Event); err != nil {
+					if err := dbToWrite.Publish(ctx, *ev.Event); errors.Is(err, errDeleted) {
+						slog.Debug("🚫 skipping deleted event", "id", ev.ID)
+						break
+					} else if err != nil {
 						log.Println("🚫 error importing tagged note", ev.ID, ":", err)
 					}
 					taggedImportedNotes++
@@ -242,7 +249,10 @@ func subscribeInboxAndChat(ctx context.Context) {
 					break // Avoid re-importing duplicates
 				}
 
-				if err := dbToPublish.Publish(ctx, *ev.Event); err != nil {
+				if err := dbToPublish.Publish(ctx, *ev.Event); errors.Is(err, errDeleted) {
+					slog.Debug("🚫 skipping deleted event", "id", ev.ID)
+					break
+				} else if err != nil {
 					log.Println("🚫 error importing tagged note", ev.ID, ":", "from relay", ev.Relay.URL, ":", err)
 					break
 				}
